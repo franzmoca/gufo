@@ -388,6 +388,17 @@ bool read_direct(platform::PlatformFile file, uint8_t* dst, uint64_t bytes,
   return true;
 }
 
+/* Concurrent readers: kReadWorkers, or GUFO_EXPERT_READ_WORKERS (1 to
+ * kReadWorkers). Some drives serve fewer independent reads in flight
+ * faster (a 990 PRO caps random reads at depth 4 and above). */
+uint32_t ReadWorkerCount() {
+  const char* env = std::getenv("GUFO_EXPERT_READ_WORKERS");
+  const long n = env ? std::strtol(env, nullptr, 10) : 0;
+  return n >= 1 && n <= static_cast<long>(kReadWorkers)
+             ? static_cast<uint32_t>(n)
+             : kReadWorkers;
+}
+
 /* The queue is sorted before dispatch. Workers read independent ranges into
  * their own pinned buffers and upload on their own streams, so the copies
  * overlap the legacy stream's kernels instead of queueing behind them; each
@@ -410,7 +421,7 @@ public:
       throw std::runtime_error("expert read pool streams");
     }
     try {
-      for (uint32_t i = 0; i < kReadWorkers; ++i)
+      for (uint32_t i = 0; i < ReadWorkerCount(); ++i)
         threads_.emplace_back([this, i] { Work(i); });
     } catch (...) {
       Stop();
@@ -2382,8 +2393,14 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   // Read admitted misses directly into their target cache slot whenever tails
   // are attached (merging is already disabled), during seeding, or when misses
   // exceed stage_rows — avoiding redundant 3x D2D hipMemcpyAsync copies.
-  if (demands > stage_rows || platform::FileValid(store->tail_file) ||
-      store->seeding)
+  // GUFO_EXPERT_STAGE_TAILS=1 stages them with tails too (ds41 E120 found
+  // staging the first rows faster there).
+  static const bool stage_tails = [] {
+    const char* env = std::getenv("GUFO_EXPERT_STAGE_TAILS");
+    return env != nullptr && env[0] == '1';
+  }();
+  if (demands > stage_rows ||
+      (platform::FileValid(store->tail_file) && !stage_tails) || store->seeding)
     for (uint32_t e = 0; e < store->n_expert; ++e)
       if (demand[e] && admit[e])
         (void)take(e, true);
