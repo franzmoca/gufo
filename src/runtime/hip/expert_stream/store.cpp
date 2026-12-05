@@ -1001,6 +1001,7 @@ struct Store::Impl {
   bool seeding = false;  // seed prepares stay out of the trace
   Stats stats;
   Stats logged_stats;
+  std::vector<uint64_t> layer_misses;  // missed routes per layer, interval
   std::chrono::steady_clock::time_point logged_at =
       std::chrono::steady_clock::now();
 
@@ -2254,6 +2255,85 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   const char* tag = policy.log_tag.c_str();
   if (layer >= store->n_layer || !routes || !n_tokens || !tables)
     return false;
+  // At the first layer of a batch, so that every prepare path counts.
+  if (layer == 0 && !store->seeding &&
+      store->stats.tokens >= store->logged_tokens + 64) {
+    const Stats s = store->stats;
+    const Stats old = store->logged_stats;
+    const uint64_t uses = s.uses - old.uses, hits = s.hits - old.hits;
+    const uint64_t tokens = s.tokens - old.tokens;
+    const uint64_t read = s.bytes_read - old.bytes_read;
+    gufo::server::Logger::LogFormatted(
+        gufo::server::LogLevel::kInfo, tag,
+        "expert cache interval: %.1f%% route hits, %.2f MiB read/token "
+        "(%.1f%% prefetched), %.2f ms host wait/token (%.2f routes, %.2f "
+        "reads), %.2f GiB allocated, %llu tokens",
+        uses ? 100.0 * static_cast<double>(hits) / uses : 0.0,
+        tokens ? static_cast<double>(read) / tokens / (1u << 20) : 0.0,
+        read ? 100.0 *
+                   static_cast<double>(s.prefetch_bytes - old.prefetch_bytes) /
+                   read
+             : 0.0,
+        tokens ? static_cast<double>(s.stall_ns - old.stall_ns) / tokens / 1e6
+               : 0.0,
+        tokens ? static_cast<double>(s.route_wait_ns - old.route_wait_ns) /
+                     tokens / 1e6
+               : 0.0,
+        tokens ? static_cast<double>(s.read_wait_ns - old.read_wait_ns) /
+                     tokens / 1e6
+               : 0.0,
+        static_cast<double>(s.cache_bytes) / kGiB,
+        static_cast<unsigned long long>(tokens));
+    const auto drives = store->readers->TakeDriveStats();
+    const double wall = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - store->logged_at)
+            .count());
+    for (int d = 0; d < 2; ++d) {
+      const auto& ds = drives[d];
+      if (!ds.reads)
+        continue;
+      gufo::server::Logger::LogFormatted(
+          gufo::server::LogLevel::kInfo, tag,
+          "expert reads drive %d: %.2f GB/s while busy, busy %.1f%% of wall, "
+          "%.2f in flight while busy, %.0f KiB a read, %.2f MiB/token",
+          d, ds.busy_ns ? static_cast<double>(ds.bytes) / ds.busy_ns : 0.0,
+          wall > 0 ? 100.0 * static_cast<double>(ds.busy_ns) / wall : 0.0,
+          ds.busy_ns ? static_cast<double>(ds.depth_ns) / ds.busy_ns : 0.0,
+          static_cast<double>(ds.bytes) / ds.reads / 1024.0,
+          tokens ? static_cast<double>(ds.bytes) / tokens / (1u << 20) : 0.0);
+    }
+    if (!store->layer_misses.empty() && tokens) {
+      std::vector<uint32_t> order(store->n_layer);
+      for (uint32_t l = 0; l < store->n_layer; ++l)
+        order[l] = l;
+      std::partial_sort(order.begin(), order.begin() + 5, order.end(),
+                        [&](uint32_t a, uint32_t b) {
+                          return store->layer_misses[a] >
+                                 store->layer_misses[b];
+                        });
+      char text[256];
+      int at = 0;
+      for (int i = 0; i < 5 && at < 200; ++i)
+        at += std::snprintf(
+            text + at, sizeof(text) - at, " L%u %.2f", order[i],
+            static_cast<double>(store->layer_misses[order[i]]) / tokens);
+      gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, tag,
+                                         "expert misses/token, top layers:%s",
+                                         text);
+      std::fill(store->layer_misses.begin(), store->layer_misses.end(), 0);
+    }
+    gufo::server::Logger::LogFormatted(
+        gufo::server::LogLevel::kInfo, tag,
+        "expert prefetch: %.2f MiB/token dropped or orphaned",
+        tokens ? static_cast<double>(s.prefetch_dropped_bytes -
+                                     old.prefetch_dropped_bytes) /
+                     tokens / (1u << 20)
+               : 0.0);
+    store->logged_at = std::chrono::steady_clock::now();
+    store->logged_stats = s;
+    store->logged_tokens = store->stats.tokens;
+  }
   const auto start = std::chrono::steady_clock::now();
   std::FILE* const trace = store->seeding ? nullptr : store->trace;
   const uint64_t trace_start = trace ? trace_now() : 0;
@@ -2365,6 +2445,11 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     if (entry.slot != kNoSlot)
       store->stats.hits += counts[e];
     missing[e] = entry.slot == kNoSlot;
+    if (missing[e] && !store->seeding) {
+      if (store->layer_misses.size() != store->n_layer)
+        store->layer_misses.assign(store->n_layer, 0);
+      store->layer_misses[layer] += counts[e];
+    }
     hits[e] = !missing[e];
     const double idle = static_cast<double>(now - entry.used_at);
     entry.uses = entry.uses * std::exp2(-idle / policy.use_half_life) +
@@ -2693,64 +2778,6 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   store->stats.stall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now() - start)
                                .count();
-  if (layer == store->n_layer - 1 &&
-      store->stats.tokens >= store->logged_tokens + 64) {
-    const Stats s = store->stats;
-    const Stats old = store->logged_stats;
-    const uint64_t uses = s.uses - old.uses, hits = s.hits - old.hits;
-    const uint64_t tokens = s.tokens - old.tokens;
-    const uint64_t read = s.bytes_read - old.bytes_read;
-    gufo::server::Logger::LogFormatted(
-        gufo::server::LogLevel::kInfo, tag,
-        "expert cache interval: %.1f%% route hits, %.2f MiB read/token "
-        "(%.1f%% prefetched), %.2f ms host wait/token (%.2f routes, %.2f "
-        "reads), %.2f GiB allocated, %llu tokens",
-        uses ? 100.0 * static_cast<double>(hits) / uses : 0.0,
-        tokens ? static_cast<double>(read) / tokens / (1u << 20) : 0.0,
-        read ? 100.0 *
-                   static_cast<double>(s.prefetch_bytes - old.prefetch_bytes) /
-                   read
-             : 0.0,
-        tokens ? static_cast<double>(s.stall_ns - old.stall_ns) / tokens / 1e6
-               : 0.0,
-        tokens ? static_cast<double>(s.route_wait_ns - old.route_wait_ns) /
-                     tokens / 1e6
-               : 0.0,
-        tokens ? static_cast<double>(s.read_wait_ns - old.read_wait_ns) /
-                     tokens / 1e6
-               : 0.0,
-        static_cast<double>(s.cache_bytes) / kGiB,
-        static_cast<unsigned long long>(tokens));
-    const auto drives = store->readers->TakeDriveStats();
-    const double wall = static_cast<double>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - store->logged_at)
-            .count());
-    for (int d = 0; d < 2; ++d) {
-      const auto& ds = drives[d];
-      if (!ds.reads)
-        continue;
-      gufo::server::Logger::LogFormatted(
-          gufo::server::LogLevel::kInfo, tag,
-          "expert reads drive %d: %.2f GB/s while busy, busy %.1f%% of wall, "
-          "%.2f in flight while busy, %.0f KiB a read, %.2f MiB/token",
-          d, ds.busy_ns ? static_cast<double>(ds.bytes) / ds.busy_ns : 0.0,
-          wall > 0 ? 100.0 * static_cast<double>(ds.busy_ns) / wall : 0.0,
-          ds.busy_ns ? static_cast<double>(ds.depth_ns) / ds.busy_ns : 0.0,
-          static_cast<double>(ds.bytes) / ds.reads / 1024.0,
-          tokens ? static_cast<double>(ds.bytes) / tokens / (1u << 20) : 0.0);
-    }
-    gufo::server::Logger::LogFormatted(
-        gufo::server::LogLevel::kInfo, tag,
-        "expert prefetch: %.2f MiB/token dropped or orphaned",
-        tokens ? static_cast<double>(s.prefetch_dropped_bytes -
-                                     old.prefetch_dropped_bytes) /
-                     tokens / (1u << 20)
-               : 0.0);
-    store->logged_at = std::chrono::steady_clock::now();
-    store->logged_stats = s;
-    store->logged_tokens = store->stats.tokens;
-  }
   // After admission: a victim's age counts this batch's tokens only from the
   // next prepare of its layer on, which measured best on DeepSeek V4.1 Flash.
   store->clock[layer] += std::min<uint64_t>(n_tokens, policy.clock_rows);
