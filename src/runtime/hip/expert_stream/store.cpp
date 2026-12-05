@@ -213,7 +213,7 @@ MapResult MapClassPages(int device, ClassRange& range, uint64_t bytes,
  * format version; records follow. */
 constexpr char kTraceMagic[8] = {'G', 'U', 'F', 'O', 'X', 'T', 'R', 'C'};
 constexpr uint32_t kTraceVersion = 2;
-constexpr uint64_t kReadBytes = 32ull << 20;
+constexpr uint64_t kReadBytes = 8ull << 20;
 constexpr uint64_t kDirectAlign = 4096;
 constexpr uint32_t kReadWorkers = 8;
 
@@ -223,7 +223,7 @@ constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
  * scan when the list runs dry or ages past kVictimsTicks prepares. Pops
  * skip slots freed, reoccupied or used since the build, so the lists need
  * no invalidation and the order among untouched slots is the scan's. */
-constexpr size_t kVictims = 32;
+constexpr size_t kVictims = 128;
 constexpr uint64_t kVictimsTicks = 512;
 constexpr uint32_t kNoLayer = std::numeric_limits<uint32_t>::max();
 
@@ -308,6 +308,7 @@ struct ReadTask {
   /* Prefetch bookkeeping of the owning job; null for demand reads. */
   std::atomic<uint64_t>* job_bytes = nullptr;
   std::atomic<bool>* job_failed = nullptr;
+  uint8_t piece = 0;
 };
 
 /* A recorded router prediction: the ids live in caller-owned pinned memory
@@ -475,13 +476,15 @@ public:
     return job;
   }
 
-  bool RunPhase(uint64_t next, const std::vector<ReadTask>& tasks,
-                bool (*overlap)(void*, const Overlap*), void* overlap_context,
-                const Overlap& info) {
+  bool StartPhase(const std::vector<ReadTask>& tasks, size_t eager_count,
+                  bool (*overlap)(void*, const Overlap*), void* overlap_context,
+                  const Overlap& info) {
     {
       std::lock_guard lock(mutex_);
       demand_ = &tasks;
       demand_next_ = 0;
+      eager_count_ = eager_count;
+      eager_done_count_ = 0;
       parked_workers_ = 0;
       phase_failed_.store(false);
       ++wake_;
@@ -491,11 +494,27 @@ public:
     {
       const auto wait_start = std::chrono::steady_clock::now();
       std::unique_lock lock(mutex_);
+      if (eager_count_ > 0)
+        eager_done_.wait(lock,
+                         [this] { return eager_done_count_ == eager_count_; });
+      last_wait_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - wait_start)
+                          .count();
+    }
+    return overlap_ok && !phase_failed_.load();
+  }
+
+  bool FinishPhase(uint64_t next) {
+    {
+      const auto wait_start = std::chrono::steady_clock::now();
+      std::unique_lock lock(mutex_);
       done_.wait(lock, [this] { return parked_workers_ == threads_.size(); });
       last_wait_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now() - wait_start)
                           .count();
       demand_ = nullptr;
+      eager_count_ = 0;
+      eager_done_count_ = 0;
       parked_workers_ = 0;
       /* After the phase: a job submitted mid-phase runs next; otherwise the
        * parked next-window job resumes. Both target `next`; anything else
@@ -515,7 +534,18 @@ public:
       }
     }
     start_.notify_all();
-    return overlap_ok && !phase_failed_.load();
+    return !phase_failed_.load();
+  }
+
+  bool RunPhase(uint64_t next, const std::vector<ReadTask>& tasks,
+                bool (*overlap)(void*, const Overlap*), void* overlap_context,
+                const Overlap& info) {
+    const bool ok1 =
+        StartPhase(tasks, tasks.size(), overlap, overlap_context, info);
+    const uint64_t w1 = last_wait_ns_;
+    const bool ok2 = FinishPhase(next);
+    last_wait_ns_ += w1;
+    return ok1 && ok2;
   }
 
   /* Time the last phase blocked on its reads after the overlapped work. */
@@ -662,6 +692,7 @@ private:
       lock.unlock();
       for (;;) {
         const ReadTask* task = nullptr;
+        size_t task_idx = 0;
         bool demand = false;
         {
           std::lock_guard lock(mutex_);
@@ -669,7 +700,8 @@ private:
             return;
           if (demand_) {
             if (demand_next_ < demand_->size()) {
-              task = &(*demand_)[demand_next_++];
+              task_idx = demand_next_++;
+              task = &(*demand_)[task_idx];
               demand = true;
             } else {
               /* Park once per phase: a worker that joined the phase from a
@@ -696,6 +728,8 @@ private:
           // phase, so their failure ends the evaluation like a demand read.
           if (!ok)
             phase_failed_.store(true);
+          if (task_idx < eager_count_ && ++eager_done_count_ == eager_count_)
+            eager_done_.notify_one();
         } else {
           --pf_inflight_;
           if (!ok && task->job_failed)
@@ -713,9 +747,11 @@ private:
   std::array<hipStream_t, kReadWorkers> streams_{};
   std::array<hipEvent_t, kReadWorkers> events_{};
   std::mutex mutex_;
-  std::condition_variable start_, done_, pf_idle_;
+  std::condition_variable start_, done_, eager_done_, pf_idle_;
   const std::vector<ReadTask>* demand_ = nullptr;
   size_t demand_next_ = 0;
+  size_t eager_count_ = 0;
+  size_t eager_done_count_ = 0;
   std::atomic<bool> phase_failed_{false};
   std::shared_ptr<PrefetchJob> pf_, pending_, parked_;
   bool pf_run_ = false, pf_stop_ = false, resolving_ = false;
@@ -762,6 +798,14 @@ struct Store::Impl {
   std::vector<uint32_t> counts, recent, stage_row;
   std::vector<uint8_t> missing, admit, hits, demand, placed;
   std::vector<uint8_t*> direct;
+  // Two-stage Prepare(..., eager_pieces) / WaitDeferred state.
+  std::vector<ReadTask> phase_tasks;
+  std::shared_ptr<PrefetchJob> deferred_adopted;
+  std::vector<uint32_t> deferred_claimed;
+  bool deferred_active = false;
+  uint32_t deferred_layer = 0;
+  uint32_t deferred_n_tokens = 0;
+  uint64_t deferred_next_window = 0;
   /* The demand stage (whole-layer, rows indexed by expert id) and the
    * compact prefetch stage (two parity halves of job-relative rows).
    * Demand reads are ordered behind the previous layer's compute by the
@@ -891,6 +935,13 @@ struct Store::Impl {
   Stats logged_stats;
 
   ~Impl() {
+    if (deferred_active && readers) {
+      deferred_active = false;
+      (void)readers->FinishPhase(deferred_next_window);
+      phase_tasks.clear();
+      deferred_adopted.reset();
+      deferred_claimed.clear();
+    }
     {
       std::lock_guard lock(pred_mutex);
       pred_stopping = true;
@@ -1097,21 +1148,30 @@ struct Store::Impl {
     const auto lower = [](const Victim& a, const Victim& b) {
       return a.score < b.score;  // max-heap of the kVictims smallest
     };
-    for (uint32_t i = 0; i < slots.size(); ++i) {
-      const Slot& s = slots[i];
-      if (s.layer == kNoSlot || s.size_class < own)
-        continue;
-      const Entry& e = entry(s.layer, s.expert);
-      const Victim v{keep(s.layer, s.expert), i, s.layer, s.expert, e.last};
-      if (list.entries.size() < kVictims) {
-        list.entries.push_back(v);
-        std::push_heap(list.entries.begin(), list.entries.end(), lower);
-      } else if (v.score < list.entries.front().score) {
-        std::pop_heap(list.entries.begin(), list.entries.end(), lower);
-        list.entries.back() = v;
-        std::push_heap(list.entries.begin(), list.entries.end(), lower);
+    const auto scan = [&](bool exact_class) {
+      for (uint32_t i = 0; i < slots.size(); ++i) {
+        const Slot& s = slots[i];
+        if (s.layer == kNoSlot)
+          continue;
+        if (exact_class ? (s.size_class != own) : (s.size_class <= own))
+          continue;
+        const Entry& e = entry(s.layer, s.expert);
+        const Victim v{keep(s.layer, s.expert), i, s.layer, s.expert, e.last};
+        if (list.entries.size() < kVictims) {
+          list.entries.push_back(v);
+          std::push_heap(list.entries.begin(), list.entries.end(), lower);
+        } else if (v.score < list.entries.front().score) {
+          std::pop_heap(list.entries.begin(), list.entries.end(), lower);
+          list.entries.back() = v;
+          std::push_heap(list.entries.begin(), list.entries.end(), lower);
+        }
       }
-    }
+    };
+    // Prefer same-class slots so smaller layers do not colonize larger-class
+    // slots (e.g. Q6_K/Q4_K layers in mixed-quant builds).
+    scan(true);
+    if (list.entries.empty())
+      scan(false);
     std::sort(list.entries.begin(), list.entries.end(), lower);
   }
 
@@ -1626,10 +1686,12 @@ bool Store::AttachTails(const char* path) {
 
 namespace {
 
+bool finish_deferred(Store::Impl* store, hipStream_t stream);
 bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
              uint32_t n_tokens, const void** tables,
              bool (*overlap)(void*, const Overlap*), void* overlap_context,
-             hipEvent_t routes_ready, hipStream_t stream);
+             hipEvent_t routes_ready, hipStream_t stream,
+             uint32_t eager_pieces = 0);
 bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
               uint32_t count, bool wide);
 
@@ -1768,10 +1830,11 @@ std::array<uint32_t, kMaxPieces> piece_order(const Store::Impl* store,
  * a worker reads a task whole into its pinned buffer of that size. */
 void append_reads(platform::PlatformFile file, platform::PlatformFile direct,
                   uint64_t offset, uint64_t bytes, uint8_t* dst,
-                  std::vector<ReadTask>& tasks) {
+                  std::vector<ReadTask>& tasks, uint8_t piece = 0) {
   for (uint64_t done = 0; done < bytes;) {
     const uint64_t n = std::min(bytes - done, kReadBytes);
-    tasks.push_back({file, direct, offset + done, n, dst + done});
+    tasks.push_back(
+        {file, direct, offset + done, n, dst + done, nullptr, nullptr, piece});
     done += n;
   }
 }
@@ -1785,14 +1848,15 @@ void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
   const Source& src = store->source[layer][p];
   const uint64_t offset = src.offset + (uint64_t)e * src.bytes;
   const TailSource& t = store->tail[layer][p];
+  const auto piece = static_cast<uint8_t>(p);
   if (!platform::FileValid(store->tail_file) || !t.stride) {
-    append_reads(src.file, src.direct, offset, src.bytes, dst, tasks);
+    append_reads(src.file, src.direct, offset, src.bytes, dst, tasks, piece);
     return;
   }
-  append_reads(src.file, src.direct, offset, t.cut, dst, tasks);
+  append_reads(src.file, src.direct, offset, t.cut, dst, tasks, piece);
   append_reads(store->tail_file, store->tail_direct,
                t.first + (uint64_t)e * t.stride, src.bytes - t.cut, dst + t.cut,
-               tasks);
+               tasks, piece);
 }
 
 /* Demand read tasks. Experts with a stage row (`row_of`, assigned in
@@ -1832,7 +1896,8 @@ std::vector<ReadTask> build_read_tasks(const Store::Impl* store, uint32_t layer,
       uint64_t left = (e - first) * src[p].bytes;
       while (left) {
         const uint64_t bytes = std::min(left, kReadBytes);
-        tasks.push_back({src[p].file, src[p].direct, offset, bytes, dst});
+        tasks.push_back({src[p].file, src[p].direct, offset, bytes, dst,
+                         nullptr, nullptr, static_cast<uint8_t>(p)});
         offset += bytes;
         dst += bytes;
         left -= bytes;
@@ -1881,8 +1946,9 @@ bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
 void append_expert_tasks(const Store::Impl* store, uint32_t layer, uint32_t row,
                          uint32_t e, std::vector<ReadTask>& tasks) {
   const std::array<uint32_t, kMaxPieces> order = piece_order(store, layer);
+  const bool piece_priority = platform::FileValid(store->tail_file);
   for (uint32_t i = 0; i < store->n_pieces; ++i) {
-    const uint32_t p = order[i];
+    const uint32_t p = piece_priority ? i : order[i];
     append_projection(
         store, layer, p, e,
         store->stage[1][p] + (uint64_t)row * store->stage_stride[p], tasks);
@@ -2030,10 +2096,85 @@ void trace_snapshot(Store::Impl* store) {
     }
 }
 
+bool finish_deferred(Store::Impl* store, hipStream_t stream) {
+  if (!store->deferred_active)
+    return true;
+  store->deferred_active = false;
+  const auto start = std::chrono::steady_clock::now();
+  const bool phase_ok =
+      store->readers->FinishPhase(store->deferred_next_window);
+  store->stats.read_wait_ns += store->readers->last_wait_ns();
+  store->phase_tasks.clear();
+  if (store->deferred_adopted) {
+    const uint64_t bytes = store->deferred_adopted->bytes.load();
+    store->stats.bytes_read += bytes;
+    store->stats.prefetch_bytes += bytes;
+    store->deferred_adopted.reset();
+  }
+  const uint32_t layer = store->deferred_layer;
+  const uint32_t n_expert = store->n_expert;
+  const uint32_t n_pieces = store->n_pieces;
+  if (!phase_ok) {
+    for (uint32_t slot_id : store->deferred_claimed) {
+      const Slot& slot = store->slots[slot_id];
+      store->entry(slot.layer, slot.expert).slot = kNoSlot;
+      store->release(slot_id);
+    }
+    store->deferred_claimed.clear();
+    for (uint32_t p = 0; p < n_pieces; ++p)
+      std::fill_n(store->table_host[p] + uint64_t{layer} * store->table_stride,
+                  n_expert, nullptr);
+    store->stats.stall_ns +=
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count();
+    return false;
+  }
+  store->deferred_claimed.clear();
+  const auto& src = store->source[layer];
+  std::array<const uint8_t**, kMaxPieces> mirror{};
+  for (uint32_t p = 0; p < n_pieces; ++p)
+    mirror[p] = store->table_host[p] + uint64_t{layer} * store->table_stride;
+  bool admit_ok = true;
+  for (uint32_t e = 0; e < n_expert; ++e) {
+    if (!store->missing[e] || store->placed[e])
+      continue;
+    const uint32_t slot_id =
+        store->acquire(layer, store->admit[e], store->hits);
+    if (slot_id == kNoSlot)
+      continue;
+    Slot& slot = store->slots[slot_id];
+    uint8_t* dst = slot.data;
+    for (uint32_t p = 0; p < n_pieces; ++p) {
+      if (hipMemcpyAsync(dst, mirror[p][e], src[p].bytes,
+                         hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+        store->release(slot_id);
+        admit_ok = false;
+        break;
+      }
+      dst += src[p].bytes;
+    }
+    if (!admit_ok)
+      break;
+    slot.layer = layer;
+    slot.expert = e;
+    store->entry(layer, e).slot = slot_id;
+  }
+  store->clock[layer] +=
+      std::min<uint64_t>(store->deferred_n_tokens, store->policy.clock_rows);
+  store->stats.stall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - start)
+                               .count();
+  return admit_ok;
+}
+
 bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
              uint32_t n_tokens, const void** tables,
              bool (*overlap)(void*, const Overlap*), void* overlap_context,
-             hipEvent_t routes_ready, hipStream_t stream) {
+             hipEvent_t routes_ready, hipStream_t stream,
+             uint32_t eager_pieces) {
+  if (store->deferred_active && !finish_deferred(store, stream))
+    return false;
   const uint32_t n_expert = store->n_expert;
   const uint32_t n_pieces = store->n_pieces;
   const uint32_t top_k = store->top_k;
@@ -2096,11 +2237,16 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
                        hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipEventRecord(store->routes_done, stream) != hipSuccess)
       return false;
-    hipError_t state;
-    while ((state = hipEventQuery(store->routes_done)) == hipErrorNotReady) {
+    if (n_tokens > 16) {
+      if (hipEventSynchronize(store->routes_done) != hipSuccess)
+        return false;
+    } else {
+      hipError_t state;
+      while ((state = hipEventQuery(store->routes_done)) == hipErrorNotReady) {
+      }
+      if (state != hipSuccess)
+        return false;
     }
-    if (state != hipSuccess)
-      return false;
     std::copy_n(store->routes_host, n_routes, ids.begin());
   } else if (hipMemcpy(ids.data(), routes, n_routes * sizeof(int32_t),
                        hipMemcpyDeviceToHost) != hipSuccess) {
@@ -2240,7 +2386,11 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
                   n_expert, nullptr);
     return false;
   };
-  if (demands > stage_rows)
+  // Read admitted misses directly into their target cache slot whenever tails
+  // are attached (merging is already disabled), during seeding, or when misses
+  // exceed stage_rows — avoiding redundant 3x D2D hipMemcpyAsync copies.
+  if (demands > stage_rows || platform::FileValid(store->tail_file) ||
+      store->seeding)
     for (uint32_t e = 0; e < store->n_expert; ++e)
       if (demand[e] && admit[e])
         (void)take(e, true);
@@ -2326,7 +2476,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   for (size_t i = 0; i < ids.size(); ++i)
     miss_rows += ids[i] >= 0 && missing[ids[i]];
   info.miss_rows = miss_rows;
-  if (n_routes <= store->split_rows) {
+  if (overlap != nullptr && n_routes <= store->split_rows) {
     /* Only a batch with both hits and misses splits its launches; any other
      * batch keeps one pass over the routes, so its rows are not uploaded. */
     if (miss_rows && miss_rows < n_routes) {
@@ -2365,6 +2515,41 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
         const uint32_t end = adopted->task_begin[e] + adopted->task_count[e];
         for (uint32_t i = std::max(adopted->task_begin[e], taken); i < end; ++i)
           tasks.push_back(adopted->tasks[i]);
+      }
+    }
+    const bool use_deferred =
+        !trace && eager_pieces > 0 && eager_pieces < n_pieces && !tasks.empty();
+    if (use_deferred) {
+      auto mid = std::stable_partition(
+          tasks.begin(), tasks.end(),
+          [eager_pieces](const ReadTask& t) { return t.piece < eager_pieces; });
+      const size_t eager_count = static_cast<size_t>(mid - tasks.begin());
+      if (eager_count < tasks.size()) {
+        store->phase_tasks = std::move(tasks);
+        if (!store->readers->StartPhase(store->phase_tasks, eager_count,
+                                        overlap, overlap_context, info)) {
+          (void)store->readers->FinishPhase(next_window);
+          store->phase_tasks.clear();
+          gufo::server::Logger::LogFormatted(
+              gufo::server::LogLevel::kError, tag,
+              "failed to stage experts or run overlapped work");
+          return abandon();
+        }
+        store->stats.read_wait_ns += store->readers->last_wait_ns();
+        store->stats.bytes_read += demand_bytes;
+        store->deferred_adopted = std::move(adopted);
+        store->deferred_claimed = std::move(claimed);
+        store->deferred_active = true;
+        store->deferred_layer = layer;
+        store->deferred_n_tokens = n_tokens;
+        store->deferred_next_window = next_window;
+        for (uint32_t p = 0; p < n_pieces; ++p)
+          tables[p] = device_table[p];
+        store->stats.stall_ns +=
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count();
+        return true;
       }
     }
     if (!store->readers->RunPhase(next_window, tasks, overlap, overlap_context,
@@ -2501,9 +2686,13 @@ bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
 bool Store::Prepare(uint32_t layer, const int32_t* routes, uint32_t n_tokens,
                     const void** tables, bool (*overlap)(void*, const Overlap*),
                     void* overlap_context, hipEvent_t routes_ready,
-                    hipStream_t stream) {
+                    hipStream_t stream, uint32_t eager_pieces) {
   return prepare(impl_.get(), layer, routes, n_tokens, tables, overlap,
-                 overlap_context, routes_ready, stream);
+                 overlap_context, routes_ready, stream, eager_pieces);
+}
+
+bool Store::WaitDeferred(hipStream_t stream) {
+  return finish_deferred(impl_.get(), stream);
 }
 
 bool Store::Prefetch(uint32_t layer, const int32_t* experts, uint32_t count,
@@ -2528,6 +2717,8 @@ bool Store::Predict(uint32_t layer, hipEvent_t done, const int32_t* ids,
 }
 
 void Store::Expect(uint32_t layer) {
+  if (impl_->deferred_active)
+    (void)finish_deferred(impl_.get(), nullptr);
   // The window keeps its half: the last prepare's kernels read the other.
   if (layer < impl_->n_layer)
     impl_->pf_window.store(
@@ -2538,6 +2729,8 @@ void Store::Expect(uint32_t layer) {
 
 void Store::PredictFlush() {
   Impl* store = impl_.get();
+  if (store->deferred_active)
+    (void)finish_deferred(store, nullptr);
   std::unique_lock lock(store->pred_mutex);
   store->pred_done.wait(
       lock, [&] { return store->pred_queue.empty() && !store->pred_active; });
@@ -2643,6 +2836,8 @@ void Store::Log() const {
 
 bool Store::Fit(uint64_t grant_bytes) {
   Impl* store = impl_.get();
+  if (store->deferred_active)
+    (void)finish_deferred(store, nullptr);
   /* The prefetch stage is bought on the first prompt anyway; buying it now
    * takes it from the grant instead of from under the cache. */
   uint64_t stage_bytes = 0;
