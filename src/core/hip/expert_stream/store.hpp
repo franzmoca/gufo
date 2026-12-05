@@ -197,11 +197,21 @@ public:
    * routes are written, the routes are read without waiting for work queued
    * after it; that work must not touch the expert stage, slots or tables.
    * An overlap callback queues its work on `stream` too. */
+  /* When `eager_pieces` is nonzero and less than `pieces`, Prepare returns as
+   * soon as pieces [0 .. eager_pieces) are ready in VRAM while the remaining
+   * pieces continue reading in the background; the caller must invoke
+   * WaitDeferred(stream) before launching kernels that read those pieces. */
   bool Prepare(uint32_t layer, const int32_t* routes, uint32_t n_tokens,
                const void** tables,
                bool (*overlap)(void*, const Overlap*) = nullptr,
                void* overlap_context = nullptr,
-               hipEvent_t routes_ready = nullptr, hipStream_t stream = nullptr);
+               hipEvent_t routes_ready = nullptr, hipStream_t stream = nullptr,
+               uint32_t eager_pieces = 0);
+
+  /* Waits for any deferred piece reads started by Prepare(..., eager_pieces),
+   * queues any pending admission copies on `stream`, and resumes prefetch.
+   * No-op returning true when no deferred phase is active. */
+  bool WaitDeferred(hipStream_t stream = nullptr);
 
   /* Queue a background read of the given uncached experts of `layer` into
    * the stage set the layer's next Prepare consumes, without displacing
