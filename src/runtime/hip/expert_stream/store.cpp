@@ -626,6 +626,25 @@ public:
    * them into its statistics from its own thread. */
   uint64_t TakeOrphaned() { return orphaned_.exchange(0); }
 
+  /* Per-drive read accounting: drive 0 holds the model files, drive 1 the
+   * expert-tails file. busy_ns is the time with at least one of the drive's
+   * reads in flight, depth_ns the integral of reads in flight over time. */
+  struct DriveStats {
+    uint64_t bytes = 0, reads = 0, busy_ns = 0, depth_ns = 0;
+  };
+  void SetTailFiles(platform::PlatformFile file,
+                    platform::PlatformFile direct) {
+    tail_file_ = file;
+    tail_direct_ = direct;
+  }
+  std::array<DriveStats, 2> TakeDriveStats() {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    std::array<DriveStats, 2> out = drive_stats_;
+    drive_stats_ = {};
+    return out;
+  }
+
   /* Idle for the caller's fast path: no phase is running and no prefetch
    * task is queued or in flight. A job whose tasks all completed still
    * waits for the next phase to resolve it. */
@@ -665,6 +684,9 @@ private:
     auto* buffer = reinterpret_cast<uint8_t*>((raw + kDirectAlign - 1) /
                                               kDirectAlign * kDirectAlign);
     uint64_t skip = 0;
+    const int drive =
+        platform::FileValid(tail_file_) && task.file == tail_file_ ? 1 : 0;
+    DriveBegin(drive);
     const bool direct =
         read_direct(task.direct, buffer, task.bytes, task.offset, &skip);
     if (direct)
@@ -673,8 +695,11 @@ private:
       skip = 0;
       ++buffered_reads_;
     }
-    if (!direct && !read_all(task.file, buffer, task.bytes, task.offset))
+    if (!direct && !read_all(task.file, buffer, task.bytes, task.offset)) {
+      DriveEnd(drive, 0);
       return false;
+    }
+    DriveEnd(drive, task.bytes);
     {
       // Device work of this thread's own: a remap barrier elsewhere waits
       // for it and holds the next upload back (RemapBarrier).
@@ -774,6 +799,38 @@ private:
   bool stopping_ = false;
   std::atomic<uint64_t> direct_reads_{0}, buffered_reads_{0};
   std::atomic<uint64_t> orphaned_{0};
+  platform::PlatformFile tail_file_ = platform::kInvalidFile;
+  platform::PlatformFile tail_direct_ = platform::kInvalidFile;
+  std::mutex drive_mutex_;
+  std::array<DriveStats, 2> drive_stats_{};
+  std::array<uint32_t, 2> drive_inflight_{};
+  std::chrono::steady_clock::time_point drive_last_ =
+      std::chrono::steady_clock::now();
+
+  void AdvanceDrives(std::chrono::steady_clock::time_point now) {
+    const auto dt = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - drive_last_)
+            .count());
+    for (int d = 0; d < 2; ++d) {
+      if (drive_inflight_[d]) {
+        drive_stats_[d].busy_ns += dt;
+        drive_stats_[d].depth_ns += dt * drive_inflight_[d];
+      }
+    }
+    drive_last_ = now;
+  }
+  void DriveBegin(int d) {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    ++drive_inflight_[d];
+  }
+  void DriveEnd(int d, uint64_t bytes) {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    --drive_inflight_[d];
+    drive_stats_[d].bytes += bytes;
+    ++drive_stats_[d].reads;
+  }
 };
 
 }  // namespace
@@ -944,6 +1001,8 @@ struct Store::Impl {
   bool seeding = false;  // seed prepares stay out of the trace
   Stats stats;
   Stats logged_stats;
+  std::chrono::steady_clock::time_point logged_at =
+      std::chrono::steady_clock::now();
 
   ~Impl() {
     if (deferred_active && readers) {
@@ -1687,6 +1746,8 @@ bool Store::AttachTails(const char* path) {
     store->owned_files.push_back(reopened);
   }
   store->tail = tail;
+  if (store->readers)
+    store->readers->SetTailFiles(store->tail_file, store->tail_direct);
   gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, tag,
                                      "expert tails %s: %.2f GiB, %.0f%% of "
                                      "each expert read from the model file",
@@ -2660,6 +2721,33 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
                : 0.0,
         static_cast<double>(s.cache_bytes) / kGiB,
         static_cast<unsigned long long>(tokens));
+    const auto drives = store->readers->TakeDriveStats();
+    const double wall = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - store->logged_at)
+            .count());
+    for (int d = 0; d < 2; ++d) {
+      const auto& ds = drives[d];
+      if (!ds.reads)
+        continue;
+      gufo::server::Logger::LogFormatted(
+          gufo::server::LogLevel::kInfo, tag,
+          "expert reads drive %d: %.2f GB/s while busy, busy %.1f%% of wall, "
+          "%.2f in flight while busy, %.0f KiB a read, %.2f MiB/token",
+          d, ds.busy_ns ? static_cast<double>(ds.bytes) / ds.busy_ns : 0.0,
+          wall > 0 ? 100.0 * static_cast<double>(ds.busy_ns) / wall : 0.0,
+          ds.busy_ns ? static_cast<double>(ds.depth_ns) / ds.busy_ns : 0.0,
+          static_cast<double>(ds.bytes) / ds.reads / 1024.0,
+          tokens ? static_cast<double>(ds.bytes) / tokens / (1u << 20) : 0.0);
+    }
+    gufo::server::Logger::LogFormatted(
+        gufo::server::LogLevel::kInfo, tag,
+        "expert prefetch: %.2f MiB/token dropped or orphaned",
+        tokens ? static_cast<double>(s.prefetch_dropped_bytes -
+                                     old.prefetch_dropped_bytes) /
+                     tokens / (1u << 20)
+               : 0.0);
+    store->logged_at = std::chrono::steady_clock::now();
     store->logged_stats = s;
     store->logged_tokens = store->stats.tokens;
   }
