@@ -309,6 +309,10 @@ struct ReadTask {
   std::atomic<uint64_t>* job_bytes = nullptr;
   std::atomic<bool>* job_failed = nullptr;
   uint8_t piece = 0;
+  /* The destination is host memory the device reads in place (the
+   * prefetch stage with GUFO_EXPERT_HOST_STAGE): a CPU copy, not an upload
+   * queued behind the device's kernels. */
+  bool host = false;
 };
 
 /* A recorded router prediction: the ids live in caller-owned pinned memory
@@ -342,6 +346,7 @@ struct PrefetchJob {
   /* A prefill-scale prediction; only a batch-scale prepare adopts it, so a
    * decode step never inherits a whole-prompt expert set. */
   bool wide = false;
+  bool host = false;  // staged in Impl::host_stage
   size_t taken = 0;  // tasks already handed to workers
 };
 
@@ -700,7 +705,9 @@ private:
       return false;
     }
     DriveEnd(drive, task.bytes);
-    {
+    if (task.host) {
+      std::memcpy(task.destination, buffer + skip, task.bytes);
+    } else {
       // Device work of this thread's own: a remap barrier elsewhere waits
       // for it and holds the next upload back (RemapBarrier).
       const mem::DeviceWorkScope device_work;
@@ -888,6 +895,11 @@ struct Store::Impl {
    * smaller ones (the builds mix 50- to 82-byte block types). */
   std::array<uint64_t, kMaxPieces> stage_stride{};
   bool stage_pairs = false;
+  /* Prompt-scale (wide) prefetch jobs stage into pinned, coherent host
+   * memory the CPU fills: their reads complete while a prompt pass's long
+   * kernels run, which device uploads waited behind (glm53 E56). Same layout as
+   * stage[1]; null when GUFO_EXPERT_HOST_STAGE=0 or unavailable. */
+  std::array<uint8_t*, kMaxPieces> host_stage{};
   /* The only prediction window a concurrent prefetch submission may target:
    * the next prepare call's (window_of). Set by that call before its reads
    * begin. */
@@ -1990,14 +2002,19 @@ bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
   for (uint32_t p = 0; p < store->n_pieces; ++p)
     for (uint32_t layer = 0; layer < store->n_layer; ++layer)
       bytes[p] = std::max(bytes[p], store->source[layer][p].bytes);
-  if (stage_bytes) {
-    *stage_bytes = 0;
-    for (uint32_t p = 0; p < store->n_pieces; ++p)
-      *stage_bytes +=
-          bytes[p] * store->policy.prefetch_stage_rows + store->read_margin;
-  }
-  if (store->stage_pairs)
+  uint64_t one_stage = 0;
+  for (uint32_t p = 0; p < store->n_pieces; ++p)
+    one_stage +=
+        bytes[p] * store->policy.prefetch_stage_rows + store->read_margin;
+  // The host stage is the same memory on an APU: it comes out of the grant.
+  const auto report = [&] {
+    if (stage_bytes)
+      *stage_bytes = one_stage * (store->host_stage[0] ? 2 : 1);
+  };
+  if (store->stage_pairs) {
+    report();
     return true;
+  }
   store->stage_stride = bytes;
   for (uint32_t p = 0; p < store->n_pieces; ++p)
     if (hipMalloc(&store->stage[1][p],
@@ -2010,21 +2027,42 @@ bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
       }
       return false;
     }
+  // GUFO_EXPERT_HOST_STAGE=0 keeps wide jobs in the device stage.
+  const char* env = std::getenv("GUFO_EXPERT_HOST_STAGE");
+  if (env == nullptr || env[0] != '0') {
+    bool host_ok = true;
+    for (uint32_t p = 0; p < store->n_pieces && host_ok; ++p)
+      host_ok = hipHostMalloc(reinterpret_cast<void**>(&store->host_stage[p]),
+                              bytes[p] * store->policy.prefetch_stage_rows +
+                                  store->read_margin,
+                              hipHostMallocCoherent) == hipSuccess;
+    if (!host_ok)
+      for (uint8_t*& row : store->host_stage) {
+        if (row)
+          (void)hipHostFree(row);
+        row = nullptr;
+      }
+  }
   store->stage_pairs = true;
+  report();
   return true;
 }
 
 /* Prefetch tasks of one expert into a compact stage row: a chunked range
  * per piece, in the file/offset-sorted piece order. */
 void append_expert_tasks(const Store::Impl* store, uint32_t layer, uint32_t row,
-                         uint32_t e, std::vector<ReadTask>& tasks) {
+                         uint32_t e, bool host, std::vector<ReadTask>& tasks) {
   const std::array<uint32_t, kMaxPieces> order = piece_order(store, layer);
   const bool piece_priority = platform::FileValid(store->tail_file);
   for (uint32_t i = 0; i < store->n_pieces; ++i) {
     const uint32_t p = piece_priority ? i : order[i];
-    append_projection(
-        store, layer, p, e,
-        store->stage[1][p] + (uint64_t)row * store->stage_stride[p], tasks);
+    const size_t first = tasks.size();
+    append_projection(store, layer, p, e,
+                      (host ? store->host_stage[p] : store->stage[1][p]) +
+                          (uint64_t)row * store->stage_stride[p],
+                      tasks);
+    for (size_t t = first; t < tasks.size(); ++t)
+      tasks[t].host = host;
   }
 }
 
@@ -2039,6 +2077,7 @@ std::shared_ptr<PrefetchJob> build_prefetch_job(
   job->layer = layer;
   job->window = window;
   job->wide = wide;
+  job->host = wide && store->host_stage[0] != nullptr;
   job->task_begin.assign(n_expert, 0);
   job->task_count.assign(n_expert, 0);
   job->row_of.assign(n_expert, 0);
@@ -2069,7 +2108,7 @@ std::shared_ptr<PrefetchJob> build_prefetch_job(
       continue;
     job->row_of[e] = base + used++;
     job->task_begin[e] = static_cast<uint32_t>(job->tasks.size());
-    append_expert_tasks(store, layer, job->row_of[e], e, job->tasks);
+    append_expert_tasks(store, layer, job->row_of[e], e, job->host, job->tasks);
     job->task_count[e] =
         static_cast<uint32_t>(job->tasks.size()) - job->task_begin[e];
     job->experts.push_back(e);
@@ -2097,9 +2136,25 @@ void PredictWork(Store::Impl* store) {
       store->pred_queue.erase(store->pred_queue.begin());
       store->pred_active = true;
     }
-    if (hipEventSynchronize(prediction.event) == hipSuccess)
-      (void)prefetch(store, prediction.layer, prediction.ids, prediction.count,
-                     prediction.wide);
+    if (hipEventSynchronize(prediction.event) == hipSuccess) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const uint64_t window = store->pf_window.load(std::memory_order_acquire);
+      const bool ok = prefetch(store, prediction.layer, prediction.ids,
+                               prediction.count, prediction.wide);
+      static const bool prepare_log = [] {
+        const char* env = std::getenv("GUFO_EXPERT_PREPARE_LOG");
+        return env != nullptr && env[0] == '1';
+      }();
+      if (prepare_log && prediction.wide)
+        gufo::server::Logger::LogFormatted(
+            gufo::server::LogLevel::kInfo, store->policy.log_tag.c_str(),
+            "predict L%u (%u routes, window L%u): %s in %.1f ms",
+            prediction.layer, prediction.count, window_layer(window),
+            ok ? "submitted" : "rejected",
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0)
+                .count());
+    }
     {
       std::lock_guard lock(store->pred_mutex);
       store->pred_active = false;
@@ -2488,6 +2543,40 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   if (phase)
     adopted = store->readers->Resolve(
         window, next_window, n_tokens >= policy.sweep_tokens, &dropped);
+  // GUFO_EXPERT_PREPARE_LOG=1 (experiments): one line per prompt-scale
+  // prepare with its misses, the adopted job's progress and the read wait.
+  static const bool prepare_log = [] {
+    const char* env = std::getenv("GUFO_EXPERT_PREPARE_LOG");
+    return env != nullptr && env[0] == '1';
+  }();
+  const bool log_this = prepare_log && n_tokens >= policy.sweep_tokens;
+  const uint64_t log_job_bytes = adopted ? adopted->bytes.load() : 0;
+  const size_t log_job_taken = adopted ? adopted->taken : 0;
+  const size_t log_job_tasks = adopted ? adopted->tasks.size() : 0;
+  const size_t log_job_experts = adopted ? adopted->experts.size() : 0;
+  const auto log_prepare = [&](uint64_t demand_bytes, uint64_t wait_ns,
+                               bool deferred) {
+    if (!log_this)
+      return;
+    uint32_t covered = 0;
+    if (adopted)
+      for (uint32_t e = 0; e < n_expert; ++e)
+        covered += missing[e] && adopted->task_count[e] ? 1u : 0u;
+    gufo::server::Logger::LogFormatted(
+        gufo::server::LogLevel::kInfo, tag,
+        "prepare L%u n=%u: %u misses, job %s (%zu experts, %zu/%zu tasks "
+        "done, %.0f MB) covers %u, demand %.0f MB, wait %.1f ms%s, %.1f ms "
+        "in prepare",
+        layer, n_tokens, misses,
+        adopted ? "adopted"
+                : (dropped ? "dropped"
+                           : (window == kNoWindow ? "no-window" : "none")),
+        log_job_experts, log_job_taken, log_job_tasks, log_job_bytes / 1e6,
+        covered, demand_bytes / 1e6, wait_ns / 1e6, deferred ? " (eager)" : "",
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start)
+            .count());
+  };
   store->stats.bytes_read += dropped;
   store->stats.prefetch_dropped_bytes += dropped;
   /* The slots lent to the previous call are free of readers now: every
@@ -2612,7 +2701,8 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     for (uint32_t p = 0; p < n_pieces; ++p) {
       const uint8_t* row =
           covered
-              ? store->stage[1][p] + (uint64_t)job_row * store->stage_stride[p]
+              ? (adopted->host ? store->host_stage[p] : store->stage[1][p]) +
+                    (uint64_t)job_row * store->stage_stride[p]
               : store->stage[0][p] + (uint64_t)demand_row * src[p].bytes;
       const uint8_t* entry = base ? base + staged : row;
       changed[p] = changed[p] || mirror[p][e] != entry;
@@ -2700,6 +2790,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
         }
         store->stats.read_wait_ns += store->readers->last_wait_ns();
         store->stats.bytes_read += demand_bytes;
+        log_prepare(demand_bytes, store->readers->last_wait_ns(), true);
         store->deferred_adopted = std::move(adopted);
         store->deferred_claimed = std::move(claimed);
         store->deferred_active = true;
@@ -2726,6 +2817,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     store->stats.bytes_read += demand_bytes;
     trace_read_wait = store->readers->last_wait_ns();
     trace_demand = demand_bytes;
+    log_prepare(demand_bytes, trace_read_wait, false);
     if (adopted) {
       const uint64_t bytes = adopted->bytes.load();
       trace_adopted = bytes;
