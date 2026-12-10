@@ -980,6 +980,8 @@ struct Store::Impl {
    * recorded behind them) orders them before any mirror is rewritten. */
   std::array<const uint8_t**, kMaxPieces> table_host{};
   std::array<const uint8_t**, kMaxPieces> table{};
+  bool coherent_tables =
+      false;  // APU: GPU reads coherent table_host/split_host directly
   uint64_t table_entries = 0;  // n_layer * n_expert
   uint32_t table_stride = 0;   // Layout::table_experts, or n_expert
   /* The tables of the last Prepare, as Overlap::table and its result. */
@@ -990,6 +992,11 @@ struct Store::Impl {
    * stream, so work queued after the router keeps the device busy. */
   hipStream_t routes_stream = nullptr;
   hipEvent_t routes_done = nullptr;  // the caller stream's routes copy
+  /* Async D2D admission copies run off the compute stream so they overlap
+   * with the layer's down projection and the next layer's attention. */
+  hipStream_t admit_stream = nullptr;
+  hipEvent_t admit_done = nullptr;
+  bool admit_pending = false;
   int32_t* routes_host = nullptr;
   size_t routes_capacity = 0;
   std::vector<platform::PlatformFile> owned_files;  // handles the store opened
@@ -1126,6 +1133,10 @@ struct Store::Impl {
       (void)hipStreamDestroy(routes_stream);
     if (routes_done)
       (void)hipEventDestroy(routes_done);
+    if (admit_done)
+      (void)hipEventDestroy(admit_done);
+    if (admit_stream)
+      (void)hipStreamDestroy(admit_stream);
   }
 
   /* Memory the cache may take now: host memory, and with device pages the
@@ -1612,10 +1623,16 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
     store->emergency_row_bytes += max_bytes[p];
   /* The second stage set (prefetch) is allocated lazily, after the startup
    * seed has taken its memory, so it never shrinks the resident set. */
+  const char* coherent_env = std::getenv("GUFO_EXPERT_COHERENT_TABLES");
+  store->coherent_tables = platform::DevicePagesUseHostMemory() &&
+                           (coherent_env == nullptr || coherent_env[0] != '0');
+  const unsigned int host_flags =
+      store->coherent_tables ? hipHostMallocCoherent : hipHostMallocDefault;
   for (uint32_t p = 0; p < store->n_pieces && ok; ++p)
-    ok = hipHostMalloc(reinterpret_cast<void**>(&store->table_host[p]),
-                       uint64_t{n_layer} * store->table_stride *
-                           sizeof(const uint8_t*)) == hipSuccess &&
+    ok = hipHostMalloc(
+             reinterpret_cast<void**>(&store->table_host[p]),
+             uint64_t{n_layer} * store->table_stride * sizeof(const uint8_t*),
+             host_flags) == hipSuccess &&
          hipMalloc(reinterpret_cast<void**>(&store->table[p]),
                    uint64_t{n_layer} * store->table_stride *
                        sizeof(const uint8_t*)) == hipSuccess &&
@@ -1632,7 +1649,12 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
     ok = hipMalloc(reinterpret_cast<void**>(&store->split),
                    2 * store->split_rows * sizeof(int32_t)) == hipSuccess &&
          hipHostMalloc(reinterpret_cast<void**>(&store->split_host),
-                       2 * store->split_rows * sizeof(int32_t)) == hipSuccess;
+                       2 * store->split_rows * sizeof(int32_t),
+                       host_flags) == hipSuccess &&
+         hipStreamCreateWithFlags(&store->admit_stream, hipStreamNonBlocking) ==
+             hipSuccess &&
+         hipEventCreateWithFlags(&store->admit_done, hipEventDisableTiming) ==
+             hipSuccess;
   if (!ok) {
     gufo::server::Logger::LogFormatted(
         gufo::server::LogLevel::kError, tag,
@@ -2339,6 +2361,8 @@ bool finish_deferred(Store::Impl* store, hipStream_t stream) {
   for (uint32_t p = 0; p < n_pieces; ++p)
     mirror[p] = store->table_host[p] + uint64_t{layer} * store->table_stride;
   bool admit_ok = true;
+  bool any_admit = false;
+  hipStream_t copy_stream = store->admit_stream ? store->admit_stream : stream;
   for (uint32_t e = 0; e < n_expert; ++e) {
     if (!store->missing[e] || store->placed[e])
       continue;
@@ -2350,7 +2374,7 @@ bool finish_deferred(Store::Impl* store, hipStream_t stream) {
     uint8_t* dst = slot.data;
     for (uint32_t p = 0; p < n_pieces; ++p) {
       if (hipMemcpyAsync(dst, mirror[p][e], src[p].bytes,
-                         hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                         hipMemcpyDeviceToDevice, copy_stream) != hipSuccess) {
         store->release(slot_id);
         admit_ok = false;
         break;
@@ -2359,9 +2383,16 @@ bool finish_deferred(Store::Impl* store, hipStream_t stream) {
     }
     if (!admit_ok)
       break;
+    any_admit = true;
     slot.layer = layer;
     slot.expert = e;
     store->entry(layer, e).slot = slot_id;
+  }
+  if (any_admit && store->admit_stream) {
+    if (hipEventRecord(store->admit_done, store->admit_stream) != hipSuccess)
+      admit_ok = false;
+    else
+      store->admit_pending = true;
   }
   store->clock[layer] +=
       std::min<uint64_t>(store->deferred_n_tokens, store->policy.clock_rows);
@@ -2515,10 +2546,20 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
         hipEventCreateWithFlags(&store->routes_done, hipEventDisableTiming) !=
             hipSuccess)
       return false;
-    if (hipMemcpyAsync(store->routes_host, routes, n_routes * sizeof(int32_t),
-                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
-        hipEventRecord(store->routes_done, stream) != hipSuccess)
-      return false;
+    hipPointerAttribute_t attr{};
+    const bool routes_is_host =
+        store->coherent_tables &&
+        hipPointerGetAttributes(&attr, routes) == hipSuccess &&
+        attr.type == hipMemoryTypeHost;
+    if (routes_is_host) {
+      if (hipEventRecord(store->routes_done, stream) != hipSuccess)
+        return false;
+    } else {
+      if (hipMemcpyAsync(store->routes_host, routes, n_routes * sizeof(int32_t),
+                         hipMemcpyDeviceToHost, stream) != hipSuccess ||
+          hipEventRecord(store->routes_done, stream) != hipSuccess)
+        return false;
+    }
     if (n_tokens > 16) {
       if (hipEventSynchronize(store->routes_done) != hipSuccess)
         return false;
@@ -2529,10 +2570,16 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
       if (state != hipSuccess)
         return false;
     }
-    std::copy_n(store->routes_host, n_routes, ids.begin());
+    std::copy_n(routes_is_host ? routes : store->routes_host, n_routes,
+                ids.begin());
   } else if (hipMemcpy(ids.data(), routes, n_routes * sizeof(int32_t),
                        hipMemcpyDeviceToHost) != hipSuccess) {
     return false;
+  }
+  if (store->admit_pending) {
+    if (hipEventSynchronize(store->admit_done) != hipSuccess)
+      return false;
+    store->admit_pending = false;
   }
   store->stats.route_wait_ns +=
       std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2785,12 +2832,16 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
       staged += src[p].bytes;
     }
   }
-  for (uint32_t p = 0; p < n_pieces; ++p)
-    if (changed[p] &&
-        hipMemcpyAsync(device_table[p], mirror[p],
-                       store->n_expert * sizeof(uint8_t*),
-                       hipMemcpyHostToDevice, stream) != hipSuccess)
-      return abandon();
+  if (store->coherent_tables) {
+    std::atomic_thread_fence(std::memory_order_release);
+  } else {
+    for (uint32_t p = 0; p < n_pieces; ++p)
+      if (changed[p] &&
+          hipMemcpyAsync(device_table[p], mirror[p],
+                         store->n_expert * sizeof(uint8_t*),
+                         hipMemcpyHostToDevice, stream) != hipSuccess)
+        return abandon();
+  }
   /* The hit and miss rows keep their route positions, each array holding -1
    * for the other's experts, so one launch over either array leaves exactly
    * the other launch's rows to fill. */
@@ -2798,7 +2849,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   info.layer = layer;
   info.rows = static_cast<uint32_t>(n_routes);
   for (uint32_t p = 0; p < n_pieces; ++p)
-    store->prepared[p] = device_table[p];
+    store->prepared[p] = store->coherent_tables ? mirror[p] : device_table[p];
   info.table = store->prepared.data();
   uint32_t miss_rows = 0;
   for (size_t i = 0; i < ids.size(); ++i)
@@ -2816,12 +2867,18 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
         hit[i] = is_miss ? -1 : id;  // a dropped slot stays -1 in both
         miss[i] = is_miss ? id : -1;
       }
-      info.hit_ids = store->split;
-      info.miss_ids = store->split + n_routes;
-      if (hipMemcpyAsync(store->split, store->split_host,
-                         2 * n_routes * sizeof(int32_t), hipMemcpyHostToDevice,
-                         stream) != hipSuccess)
-        return abandon();
+      if (store->coherent_tables) {
+        std::atomic_thread_fence(std::memory_order_release);
+        info.hit_ids = store->split_host;
+        info.miss_ids = store->split_host + n_routes;
+      } else {
+        info.hit_ids = store->split;
+        info.miss_ids = store->split + n_routes;
+        if (hipMemcpyAsync(store->split, store->split_host,
+                           2 * n_routes * sizeof(int32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess)
+          return abandon();
+      }
     }
   }
   if (phase) {
@@ -2873,7 +2930,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
         store->deferred_n_tokens = n_tokens;
         store->deferred_next_window = next_window;
         for (uint32_t p = 0; p < n_pieces; ++p)
-          tables[p] = device_table[p];
+          tables[p] = store->coherent_tables ? mirror[p] : device_table[p];
         store->stats.stall_ns +=
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start)
@@ -2902,6 +2959,8 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   } else if (overlap && !overlap(overlap_context, &info)) {
     return abandon();
   }
+  bool any_admit = false;
+  hipStream_t copy_stream = store->admit_stream ? store->admit_stream : stream;
   for (uint32_t e = 0; e < n_expert; ++e) {
     if (!missing[e] || placed[e])
       continue;
@@ -2914,18 +2973,24 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     uint8_t* dst = slot.data;
     for (uint32_t p = 0; p < n_pieces; ++p) {
       if (hipMemcpyAsync(dst, mirror[p][e], src[p].bytes,
-                         hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                         hipMemcpyDeviceToDevice, copy_stream) != hipSuccess) {
         store->release(slot_id);
         return false;
       }
       dst += src[p].bytes;
     }
+    any_admit = true;
     slot.layer = layer;
     slot.expert = e;
     store->entry(layer, e).slot = slot_id;
   }
+  if (any_admit && store->admit_stream) {
+    if (hipEventRecord(store->admit_done, store->admit_stream) != hipSuccess)
+      return false;
+    store->admit_pending = true;
+  }
   for (uint32_t p = 0; p < n_pieces; ++p)
-    tables[p] = device_table[p];
+    tables[p] = store->coherent_tables ? mirror[p] : device_table[p];
   if (trace) {
     // 'P': one prepare, its timing and each route's hit before admission.
     std::FILE* f = trace;
