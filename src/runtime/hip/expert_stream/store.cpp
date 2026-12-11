@@ -1902,16 +1902,21 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
              uint32_t eager_pieces = 0);
 bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
               uint32_t count, bool wide);
+std::array<uint32_t, kMaxPieces> piece_order(const Store::Impl* store,
+                                             uint32_t layer);
+void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
+                       uint32_t e, uint8_t* dst, std::vector<ReadTask>& tasks);
 
 }  // namespace
 
 /* Fills the room the grant leaves with Policy::ranking first, then every
  * expert it leaves out, interleaved across layers, as far as the cache's
- * limit and free memory reach. Startup work: it does not count as inference
+ * limit and free memory reach. Allocates all target slots up front in ranking
+ * order and reads every layer in one RunPhase so both drives stay saturated
+ * with no inter-layer stalls. Startup work: it does not count as inference
  * in the statistics. */
 static bool seed_cache(Store::Impl* store) {
   const uint32_t n_layer = store->n_layer;
-  const uint32_t top_k = store->top_k;
   const char* source = store->policy.ranking_source.empty()
                            ? "no ranking"
                            : store->policy.ranking_source.c_str();
@@ -1938,74 +1943,90 @@ static bool seed_cache(Store::Impl* store) {
   }
   if (!target)
     return true;
-  int32_t* device_ids = nullptr;
-  const uint32_t seed_slots = (store->n_expert + top_k - 1) / top_k * top_k;
-  if (hipMalloc(&device_ids, seed_slots * sizeof(int32_t)) != hipSuccess)
-    return false;
   const auto begin = std::chrono::steady_clock::now();
-  const Stats previous = store->stats;
-  std::vector<uint8_t> selected(store->table_entries, 0);
-  std::vector<std::vector<Ranked>> by_layer(n_layer);
-  for (size_t i = 0; i < target; ++i)
-    by_layer[ranked[i].layer].push_back(ranked[i]);
-  bool ok = true;
-  store->seeding = true;
-  /* Seeded experts start with exactly the Policy::seed_uses value: the seed
-   * prepare's own uses and clock advance are undone after it. */
-  const auto seed = [&](uint32_t l) {
-    for (const Ranked& item : by_layer[l]) {
-      Entry& seeded = store->entry(l, item.expert);
+  struct SeedSlot {
+    uint32_t layer;
+    uint32_t expert;
+    uint32_t slot;
+  };
+  std::vector<SeedSlot> allocated;
+  allocated.reserve(target);
+  std::vector<uint8_t> no_hits(store->n_expert, 0);
+  ++store->tick;
+  for (size_t i = 0; i < target; ++i) {
+    const Ranked& item = ranked[i];
+    if (store->entry(item.layer, item.expert).slot != kNoSlot)
+      continue;
+    const uint32_t slot_id = store->acquire(item.layer, false, no_hits);
+    if (slot_id == kNoSlot)
+      continue;
+    allocated.push_back({item.layer, item.expert, slot_id});
+  }
+  const auto t_map = std::chrono::steady_clock::now();
+
+  std::vector<std::vector<std::pair<uint32_t, uint32_t>>> by_layer_alloc(
+      n_layer);
+  for (const SeedSlot& a : allocated)
+    by_layer_alloc[a.layer].push_back({a.expert, a.slot});
+
+  std::vector<ReadTask> tasks;
+  uint64_t bytes = 0;
+  for (uint32_t l = 0; l < n_layer; ++l) {
+    auto& layer_list = by_layer_alloc[l];
+    if (layer_list.empty())
+      continue;
+    std::sort(layer_list.begin(), layer_list.end());
+    const auto& src = store->source[l];
+    const uint32_t n_pieces = store->n_pieces;
+    const std::array<uint32_t, kMaxPieces> order = piece_order(store, l);
+    std::array<uint64_t, kMaxPieces> within{};
+    for (uint32_t p = 1; p < n_pieces; ++p)
+      within[p] = within[p - 1] + src[p - 1].bytes;
+    for (uint32_t pi = 0; pi < n_pieces; ++pi) {
+      const uint32_t p = order[pi];
+      for (const auto& [e, slot_id] : layer_list) {
+        append_projection(store, l, p, e,
+                          store->slots[slot_id].data + within[p], tasks);
+        bytes += src[p].bytes;
+      }
+    }
+  }
+
+  const bool ok =
+      tasks.empty() || store->readers->RunPhase(0, tasks, nullptr, nullptr, {});
+  const auto t_read = std::chrono::steady_clock::now();
+
+  if (ok) {
+    for (const SeedSlot& a : allocated) {
+      Slot& s = store->slots[a.slot];
+      s.layer = a.layer;
+      s.expert = a.expert;
+      store->entry(a.layer, a.expert).slot = a.slot;
+    }
+    uint32_t resident = 0;
+    for (size_t i = 0; i < target; ++i) {
+      const Ranked& item = ranked[i];
+      Entry& seeded = store->entry(item.layer, item.expert);
       seeded.uses =
           store->policy.seed_uses * std::min(8.0, std::log2(1.0 + item.count));
       seeded.protect = protect_of(seeded.uses, store->policy.max_class);
-      seeded.used_at = store->clock[l];
+      seeded.used_at = store->clock[item.layer];
+      resident += seeded.slot != kNoSlot;
     }
-  };
-  for (uint32_t l = 0; l < n_layer && ok; ++l) {
-    std::vector<int32_t> routes;
-    for (const Ranked& item : by_layer[l]) {
-      routes.push_back(static_cast<int32_t>(item.expert));
-      selected[uint64_t{l} * store->n_expert + item.expert] = 1;
-    }
-    seed(l);
-    if (routes.empty())
-      continue;
-    if (store->available_memory() <= floor)
-      break;
-    // Whole tokens: dropped rows pad the last one and count no use.
-    while (routes.size() % top_k)
-      routes.push_back(-1);
-    const uint64_t clock = store->clock[l];
-    const void* tables[kMaxPieces] = {};
-    ok = hipMemcpy(device_ids, routes.data(), routes.size() * sizeof(int32_t),
-                   hipMemcpyHostToDevice) == hipSuccess &&
-         prepare(store, l, device_ids,
-                 static_cast<uint32_t>(routes.size() / top_k), tables, nullptr,
-                 nullptr, nullptr, nullptr);
-    store->clock[l] = clock;
-    seed(l);
-  }
-  store->seeding = false;
-  (void)hipFree(device_ids);
-  const uint64_t bytes = store->stats.bytes_read - previous.bytes_read;
-  const uint64_t allocated = store->stats.cache_bytes;
-  store->stats = previous;
-  store->stats.cache_bytes = allocated;
-  if (ok) {
-    uint32_t resident = 0;
-    for (uint32_t l = 0; l < n_layer; ++l)
-      for (uint32_t e = 0; e < store->n_expert; ++e)
-        resident += selected[uint64_t{l} * store->n_expert + e] &&
-                    store->entry(l, e).slot != kNoSlot;
+    (void)store->readers->TakeDriveStats();
     const double seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - begin)
-            .count();
+        std::chrono::duration<double>(t_read - begin).count();
+    const double map_s = std::chrono::duration<double>(t_map - begin).count();
+    const double read_s = std::chrono::duration<double>(t_read - t_map).count();
     gufo::server::Logger::LogFormatted(
         gufo::server::LogLevel::kInfo, store->policy.log_tag.c_str(),
         "expert seed (%s): cached %u of %zu experts (%zu ranked) from %.2f GiB "
-        "in %.2f s",
+        "in %.2f s (map=%.2fs read=%.2fs)",
         source, resident, target, std::min(target, ranked_count),
-        static_cast<double>(bytes) / kGiB, seconds);
+        static_cast<double>(bytes) / kGiB, seconds, map_s, read_s);
+  } else {
+    for (const SeedSlot& a : allocated)
+      store->release(a.slot);
   }
   return ok;
 }
