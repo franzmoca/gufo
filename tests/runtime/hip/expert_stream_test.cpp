@@ -708,6 +708,48 @@ void WidePrefetchMerges(int32_t* routes) {
         "wide-merge adopts both sets");
 }
 
+void HostRoutes() {
+  // Routes the caller keeps in coherent host memory are read in place, on
+  // each of Prepare's paths: the legacy stream, a caller stream, and a
+  // routes_ready event.
+  Model m(16, 2, {{3000, 1000}});
+  Check(m.ok, "host-routes fixture");
+  if (!m.ok)
+    return;
+  Policy policy;
+  policy.log_tag = "expert_stream_test";
+  auto store = Store::Create(m.layout, policy);
+  Check(store != nullptr, "host-routes create");
+  int32_t* routes = nullptr;
+  hipStream_t stream = nullptr;
+  hipEvent_t ready = nullptr;
+  if (!store ||
+      hipHostMalloc(reinterpret_cast<void**>(&routes), 4 * sizeof(int32_t),
+                    hipHostMallocCoherent) != hipSuccess ||
+      hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) != hipSuccess ||
+      hipEventCreateWithFlags(&ready, hipEventDisableTiming) != hipSuccess) {
+    Check(false, "host-routes buffers");
+    return;
+  }
+  const void* tables[gufo::expert_stream::kMaxPieces] = {};
+  const auto prepare = [&](std::vector<int32_t> ids, hipEvent_t event,
+                           hipStream_t on) {
+    std::copy(ids.begin(), ids.end(), routes);
+    if (event && hipEventRecord(event, on) != hipSuccess)
+      return false;
+    return store->Prepare(0, routes, 2, tables, nullptr, nullptr, event, on) &&
+           hipStreamSynchronize(on) == hipSuccess &&
+           CheckTables(m, 0, ids, tables);
+  };
+  Check(prepare({0, 1, 2, 3}, nullptr, nullptr), "host-routes legacy stream");
+  Check(prepare({4, 5, 6, 7}, nullptr, stream), "host-routes caller stream");
+  Check(prepare({8, 9, 10, -1}, ready, nullptr), "host-routes routes_ready");
+  Check(store->GetStats().uses == 11, "host-routes count every route");
+  (void)hipEventDestroy(ready);
+  (void)hipStreamDestroy(stream);
+  (void)hipHostFree(routes);
+}
+
 void InvalidLayouts() {
   Policy policy;
   policy.log_tag = "expert_stream_test";
@@ -936,6 +978,7 @@ int main() {
   CallerStream(routes);
   FailedPrepareCachesNothing(routes);
   PrefetchWindowWraps(routes);
+  HostRoutes();
   TeardownSettlesReleasedRanges();
   NewRangeSettlesFirst();
   FailedRegrowthBacksOff(routes);

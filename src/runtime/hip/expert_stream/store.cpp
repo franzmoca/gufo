@@ -909,6 +909,23 @@ struct Store::Impl {
   hipEvent_t routes_done = nullptr;  // the caller stream's routes copy
   int32_t* routes_host = nullptr;
   size_t routes_capacity = 0;
+  /* Routes the caller keeps in host memory on an APU are read in place once
+   * the router is done, without a copy. The last routes pointer asked
+   * about, and whether it is such memory (callers reuse one buffer). */
+  const int32_t* routes_seen = nullptr;
+  bool routes_in_host = false;
+  bool host_routes(const int32_t* routes) {
+    if (routes != routes_seen) {
+      hipPointerAttribute_t attributes{};
+      routes_in_host =
+          coherent &&
+          hipPointerGetAttributes(&attributes, routes) == hipSuccess &&
+          attributes.type == hipMemoryTypeHost;
+      (void)hipGetLastError();  // memory HIP does not know is not an error
+      routes_seen = routes;
+    }
+    return routes_in_host;
+  }
   std::vector<platform::PlatformFile> owned_files;  // handles the store opened
   /* With an expert-tails file on a second drive, every piece read is
    * split: the head from the model file, the tail from the tails file, so
@@ -2288,7 +2305,30 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   }
   const size_t n_routes = static_cast<size_t>(n_tokens) * top_k;
   std::vector<int32_t> ids(n_routes);
-  if (routes_ready) {
+  const bool in_host = store->host_routes(routes);
+  if (in_host) {
+    /* The router's writes are visible once the event behind it completes:
+     * routes_ready, the caller stream's own work before this call, or the
+     * legacy stream's. */
+    hipError_t state = hipSuccess;
+    if (routes_ready) {
+      state = hipEventSynchronize(routes_ready);
+    } else if (stream) {
+      if (!store->routes_done &&
+          hipEventCreateWithFlags(&store->routes_done, hipEventDisableTiming) !=
+              hipSuccess)
+        return false;
+      if (hipEventRecord(store->routes_done, stream) != hipSuccess)
+        return false;
+      while ((state = hipEventQuery(store->routes_done)) == hipErrorNotReady) {
+      }
+    } else {
+      state = hipStreamSynchronize(nullptr);
+    }
+    if (state != hipSuccess)
+      return false;
+    std::copy_n(routes, n_routes, ids.begin());
+  } else if (routes_ready) {
     if (!store->routes_stream &&
         hipStreamCreateWithFlags(&store->routes_stream, hipStreamNonBlocking) !=
             hipSuccess)
