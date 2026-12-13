@@ -640,6 +640,10 @@ struct SharedActivations {
    * slot, allocated while mapped. */
   float* engram_wide[2][DS41_N_ENGRAM_LAYER] = {};
   bool wide_mapped = false;
+  /* With a streamed store on an integrated GPU, the route ids live in
+   * coherent host memory (narrow and wide alike), which the store reads in
+   * place instead of copying each layer's routes back. */
+  int32_t* route_ids_host = nullptr;
   ~SharedActivations() {
     engram_pool.Wait(ahead.tickets[DS41_N_ENGRAM_LAYER - 1]);
     engram_pool.Shutdown();
@@ -663,6 +667,8 @@ struct SharedActivations {
     narrow_pages.Unmap();
     if (wide_va)
       (void)hipMemAddressFree(wide_va, wide_va_bytes);
+    if (route_ids_host)
+      (void)hipHostFree(route_ids_host);
   }
 };
 
@@ -2300,6 +2306,12 @@ std::shared_ptr<SharedActivations> make_activations(ds41_engine* engine,
   const bool wide =
       ok && cap == engine->prefill_batch / 16 * 16 && cap < kMaxBatch;
   const uint64_t wcap = wide ? kMaxBatch : cap;
+  int device = 0, integrated = 0;
+  const bool host_routes =
+      ok && engine->expert_store && hipGetDevice(&device) == hipSuccess &&
+      hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated,
+                            device) == hipSuccess &&
+      integrated;
   struct Plan {
     void** p;
     uint64_t narrow, wide;
@@ -2320,9 +2332,10 @@ std::shared_ptr<SharedActivations> make_activations(ds41_engine* engine,
     plans.push_back({reinterpret_cast<void**>(&a.topk),
                      cap * DS41_N_INDEXER_TOP_K * sizeof(uint32_t),
                      wcap * DS41_N_INDEXER_TOP_K * sizeof(uint32_t), kOwn});
-    plans.push_back({reinterpret_cast<void**>(&a.route_ids),
-                     cap * DS41_N_EXPERT_USED * sizeof(int32_t),
-                     wcap * DS41_N_EXPERT_USED * sizeof(int32_t), kOwn});
+    if (!host_routes)
+      plans.push_back({reinterpret_cast<void**>(&a.route_ids),
+                       cap * DS41_N_EXPERT_USED * sizeof(int32_t),
+                       wcap * DS41_N_EXPERT_USED * sizeof(int32_t), kOwn});
     plans.push_back({reinterpret_cast<void**>(&a.routed_plan),
                      routed_plan_ints(cap) * sizeof(int32_t),
                      routed_plan_ints(wcap) * sizeof(int32_t), kOwn});
@@ -2392,6 +2405,15 @@ std::shared_ptr<SharedActivations> make_activations(ds41_engine* engine,
     for (const Plan& b : plans)
       if (ok && b.alias)
         ok = hipMemset(*b.p, 0, b.narrow) == hipSuccess;
+  }
+  if (ok && host_routes) {
+    const uint64_t bytes = wcap * DS41_N_EXPERT_USED * sizeof(int32_t);
+    ok = hipHostMalloc(reinterpret_cast<void**>(&sh->route_ids_host), bytes,
+                       hipHostMallocCoherent) == hipSuccess;
+    if (ok) {
+      std::memset(sh->route_ids_host, 0, bytes);
+      a.route_ids = sh->route_ids_host;
+    }
   }
   if (ok) {
     a.block_select = alloc<uint32_t>(
