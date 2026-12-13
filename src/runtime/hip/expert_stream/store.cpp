@@ -914,6 +914,15 @@ struct Store::Impl {
    * about, and whether it is such memory (callers reuse one buffer). */
   const int32_t* routes_seen = nullptr;
   bool routes_in_host = false;
+  /* Admission copies (stage row to cache slot) run on their own stream, so
+   * the caller's kernels after Prepare do not wait behind them: this call's
+   * kernels read the stage rows the copies read, and the slots they write
+   * were evicted, so no kernel still queued reads them. The next Prepare
+   * waits for them after its routes wait, before it reuses a stage row or
+   * slot; Release, Fit and teardown synchronize the device. */
+  hipStream_t admit_stream = nullptr;
+  hipEvent_t admit_done = nullptr;
+  bool admit_pending = false;
   bool host_routes(const int32_t* routes) {
     if (routes != routes_seen) {
       hipPointerAttribute_t attributes{};
@@ -1055,6 +1064,10 @@ struct Store::Impl {
       (void)hipStreamDestroy(routes_stream);
     if (routes_done)
       (void)hipEventDestroy(routes_done);
+    if (admit_done)
+      (void)hipEventDestroy(admit_done);
+    if (admit_stream)
+      (void)hipStreamDestroy(admit_stream);
   }
 
   /* Memory the cache may take now: host memory, and with device pages the
@@ -1628,7 +1641,11 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
                    2 * store->split_rows * sizeof(int32_t)) == hipSuccess &&
          hipHostMalloc(reinterpret_cast<void**>(&store->split_host),
                        2 * store->split_rows * sizeof(int32_t),
-                       host_flags) == hipSuccess;
+                       host_flags) == hipSuccess &&
+         hipStreamCreateWithFlags(&store->admit_stream, hipStreamNonBlocking) ==
+             hipSuccess &&
+         hipEventCreateWithFlags(&store->admit_done, hipEventDisableTiming) ==
+             hipSuccess;
   if (!ok) {
     gufo::server::Logger::LogFormatted(
         gufo::server::LogLevel::kError, tag,
@@ -2384,6 +2401,11 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
                        hipMemcpyDeviceToHost) != hipSuccess) {
     return false;
   }
+  if (store->admit_pending) {
+    if (hipEventSynchronize(store->admit_done) != hipSuccess)
+      return false;
+    store->admit_pending = false;
+  }
   store->stats.route_wait_ns +=
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now() - start)
@@ -2677,6 +2699,15 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   } else if (overlap && !overlap(overlap_context, &info)) {
     return abandon();
   }
+  // Queued copies, even of a failed admission, are waited for next call.
+  bool admitted = false;
+  const auto copies_queued = [&] {
+    if (!admitted)
+      return true;
+    store->admit_pending =
+        hipEventRecord(store->admit_done, store->admit_stream) == hipSuccess;
+    return store->admit_pending;
+  };
   for (uint32_t e = 0; e < n_expert; ++e) {
     if (!missing[e] || placed[e])
       continue;
@@ -2688,9 +2719,13 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     Slot& slot = store->slots[slot_id];
     uint8_t* dst = slot.data;
     for (uint32_t p = 0; p < n_pieces; ++p) {
+      admitted = true;
       if (hipMemcpyAsync(dst, mirror[p][e], src[p].bytes,
-                         hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                         hipMemcpyDeviceToDevice,
+                         store->admit_stream) != hipSuccess) {
         store->release(slot_id);
+        if (!copies_queued())
+          (void)hipStreamSynchronize(store->admit_stream);
         return false;
       }
       dst += src[p].bytes;
@@ -2698,6 +2733,11 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     slot.layer = layer;
     slot.expert = e;
     store->entry(layer, e).slot = slot_id;
+  }
+  if (!copies_queued()) {
+    // Without the event, wait here: the next call must not reuse the rows.
+    if (hipStreamSynchronize(store->admit_stream) != hipSuccess)
+      return false;
   }
   for (uint32_t p = 0; p < n_pieces; ++p)
     tables[p] = device_table[p];
