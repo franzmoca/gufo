@@ -535,6 +535,38 @@ void PrefetchWindowWraps(int32_t* routes) {
         "prefetch-wrap first layer adopts");
 }
 
+void WidePrefetchMerges(int32_t* routes) {
+  // Two wide sets for one layer, as a prompt pass's slices predict: the
+  // second adds its new experts to the first's job instead of replacing it,
+  // and the batch adopts both without rereading or dropping any.
+  Model m(16, 2, {{3000, 1000}, {3000, 1000}});
+  Check(m.ok, "wide-merge fixture");
+  if (!m.ok)
+    return;
+  Policy policy;
+  policy.sweep_tokens = 4;
+  policy.log_tag = "expert_stream_test";
+  auto store = Store::Create(m.layout, policy);
+  Check(store != nullptr, "wide-merge create");
+  if (!store)
+    return;
+  Runner run{m, *store, routes};
+  Check(run.Run(1, {0, 1}), "wide-merge previous layer");
+  const int32_t first[] = {4, 5, 6};
+  const int32_t second[] = {6, 7, 8};
+  Check(store->Prefetch(0, first, 3, /*wide=*/true) &&
+            store->Prefetch(0, second, 3, /*wide=*/true) &&
+            WaitForPrefetch(*store),
+        "wide-merge submits both");
+  const auto before = store->GetStats();
+  Check(run.Run(0, {4, 5, 6, 7, 8, 4, 5, 6}), "wide-merge bytes");
+  const auto after = store->GetStats();
+  Check(after.prefetch_bytes == before.prefetch_bytes + 5 * (3000 + 1000) &&
+            after.prefetch_dropped_bytes == before.prefetch_dropped_bytes &&
+            after.bytes_read == before.bytes_read + 5 * (3000 + 1000),
+        "wide-merge adopts both sets");
+}
+
 void InvalidLayouts() {
   Policy policy;
   policy.log_tag = "expert_stream_test";
@@ -756,6 +788,7 @@ int main() {
   FusedLayout(routes);
   OnePieceLayout(routes);
   ReleaseKeepsHottest(routes);
+  WidePrefetchMerges(routes);
   CallerStream(routes);
   FailedPrepareCachesNothing(routes);
   PrefetchWindowWraps(routes);
