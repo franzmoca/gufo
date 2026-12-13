@@ -324,6 +324,9 @@ struct ReadTask {
   /* Prefetch bookkeeping of the owning job; null for demand reads. */
   std::atomic<uint64_t>* job_bytes = nullptr;
   std::atomic<bool>* job_failed = nullptr;
+  /* The destination is the host prefetch stage, which the device reads in
+   * place: a CPU copy, not an upload queued behind the device's kernels. */
+  bool host = false;
 };
 
 /* A recorded router prediction: the ids live in caller-owned pinned memory
@@ -357,7 +360,8 @@ struct PrefetchJob {
   /* A prefill-scale prediction; only a batch-scale prepare adopts it, so a
    * decode step never inherits a whole-prompt expert set. */
   bool wide = false;
-  size_t taken = 0;  // tasks already handed to workers
+  bool host = false;  // staged in Impl::host_stage
+  size_t taken = 0;   // tasks already handed to workers
 };
 
 /* One positional read, retried when interrupted; 0 on failure or EOF. */
@@ -650,7 +654,9 @@ private:
     }
     if (!direct && !read_all(task.file, buffer, task.bytes, task.offset))
       return false;
-    {
+    if (task.host) {
+      std::memcpy(task.destination, buffer + skip, task.bytes);
+    } else {
       // Device work of this thread's own: a remap barrier elsewhere waits
       // for it and holds the next upload back (RemapBarrier).
       const mem::DeviceWorkScope device_work;
@@ -791,6 +797,12 @@ struct Store::Impl {
    * experts overruns into the other parity half when the layer after has
    * smaller ones (the builds mix 50- to 82-byte block types). */
   std::array<uint64_t, kMaxPieces> stage_stride{};
+  /* Prompt-scale (wide) prefetch jobs stage into pinned, coherent host
+   * memory with stage[1]'s layout, which the readers fill with CPU copies.
+   * An upload to the device stage waits behind the prompt pass's kernels,
+   * so a wide job's reads would mostly land after the prepare that adopts
+   * it. Null when the allocation fails: wide jobs then use stage[1]. */
+  std::array<uint8_t*, kMaxPieces> host_stage{};
   bool stage_pairs = false;
   /* The only prediction window a concurrent prefetch submission may target:
    * the next prepare call's (window_of). Set by that call before its reads
@@ -944,6 +956,9 @@ struct Store::Impl {
       for (void* p : set)
         if (p)
           (void)hipFree(p);
+    for (void* p : host_stage)
+      if (p)
+        (void)hipHostFree(p);
     for (void* p : emergency_rows)
       (void)hipFree(p);
     for (void* p : read_buffers)
@@ -1970,14 +1985,20 @@ bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
   for (uint32_t p = 0; p < store->n_pieces; ++p)
     for (uint32_t layer = 0; layer < store->n_layer; ++layer)
       bytes[p] = std::max(bytes[p], store->source[layer][p].bytes);
-  if (stage_bytes) {
+  // The host stage is the same memory on an APU: it comes out of the grant.
+  const auto report = [&] {
+    if (!stage_bytes)
+      return;
     *stage_bytes = 0;
     for (uint32_t p = 0; p < store->n_pieces; ++p)
       *stage_bytes +=
-          bytes[p] * store->policy.prefetch_stage_rows + store->read_margin;
-  }
-  if (store->stage_pairs)
+          (bytes[p] * store->policy.prefetch_stage_rows + store->read_margin) *
+          (store->host_stage[0] ? 2 : 1);
+  };
+  if (store->stage_pairs) {
+    report();
     return true;
+  }
   store->stage_stride = bytes;
   for (uint32_t p = 0; p < store->n_pieces; ++p)
     if (hipMalloc(&store->stage[1][p],
@@ -1990,20 +2011,37 @@ bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
       }
       return false;
     }
+  bool host_ok = true;
+  for (uint32_t p = 0; p < store->n_pieces && host_ok; ++p)
+    host_ok = hipHostMalloc(reinterpret_cast<void**>(&store->host_stage[p]),
+                            bytes[p] * store->policy.prefetch_stage_rows +
+                                store->read_margin,
+                            hipHostMallocCoherent) == hipSuccess;
+  if (!host_ok)
+    for (uint8_t*& row : store->host_stage) {
+      if (row)
+        (void)hipHostFree(row);
+      row = nullptr;
+    }
   store->stage_pairs = true;
+  report();
   return true;
 }
 
 /* Prefetch tasks of one expert into a compact stage row: a chunked range
  * per piece, in the file/offset-sorted piece order. */
 void append_expert_tasks(const Store::Impl* store, uint32_t layer, uint32_t row,
-                         uint32_t e, std::vector<ReadTask>& tasks) {
+                         uint32_t e, bool host, std::vector<ReadTask>& tasks) {
   const std::array<uint32_t, kMaxPieces> order = piece_order(store, layer);
   for (uint32_t i = 0; i < store->n_pieces; ++i) {
     const uint32_t p = order[i];
-    append_projection(
-        store, layer, p, e,
-        store->stage[1][p] + (uint64_t)row * store->stage_stride[p], tasks);
+    const size_t first = tasks.size();
+    append_projection(store, layer, p, e,
+                      (host ? store->host_stage[p] : store->stage[1][p]) +
+                          (uint64_t)row * store->stage_stride[p],
+                      tasks);
+    for (size_t t = first; t < tasks.size(); ++t)
+      tasks[t].host = host;
   }
 }
 
@@ -2018,6 +2056,7 @@ std::shared_ptr<PrefetchJob> build_prefetch_job(
   job->layer = layer;
   job->window = window;
   job->wide = wide;
+  job->host = wide && store->host_stage[0] != nullptr;
   job->task_begin.assign(n_expert, 0);
   job->task_count.assign(n_expert, 0);
   job->row_of.assign(n_expert, 0);
@@ -2048,7 +2087,7 @@ std::shared_ptr<PrefetchJob> build_prefetch_job(
       continue;
     job->row_of[e] = base + used++;
     job->task_begin[e] = static_cast<uint32_t>(job->tasks.size());
-    append_expert_tasks(store, layer, job->row_of[e], e, job->tasks);
+    append_expert_tasks(store, layer, job->row_of[e], e, job->host, job->tasks);
     job->task_count[e] =
         static_cast<uint32_t>(job->tasks.size()) - job->task_begin[e];
     job->experts.push_back(e);
@@ -2415,7 +2454,8 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     for (uint32_t p = 0; p < n_pieces; ++p) {
       const uint8_t* row =
           covered
-              ? store->stage[1][p] + (uint64_t)job_row * store->stage_stride[p]
+              ? (adopted->host ? store->host_stage[p] : store->stage[1][p]) +
+                    (uint64_t)job_row * store->stage_stride[p]
               : store->stage[0][p] + (uint64_t)demand_row * src[p].bytes;
       const uint8_t* entry = base ? base + staged : row;
       changed[p] = changed[p] || mirror[p][e] != entry;

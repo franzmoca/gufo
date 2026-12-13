@@ -327,9 +327,10 @@ void OnePieceLayout(int32_t* routes) {
             store->GetStats().cache_bytes == 0,
         "one-piece nothing cached before fit");
   Check(store->Release(1) == 0, "one-piece release needs a grant");
-  // A grant takes the prefetch stage first, bounds the cache, and fills the
-  // room left from the ranking, outside the statistics.
-  const uint64_t stage = uint64_t{3000} * policy.prefetch_stage_rows;
+  // A grant takes the prefetch stages first (the device stage and the host
+  // stage of prompt-scale jobs, of the same size), bounds the cache, and
+  // fills the room left from the ranking, outside the statistics.
+  const uint64_t stage = 2 * (uint64_t{3000} * policy.prefetch_stage_rows);
   const auto before = store->GetStats();
   Check(store->Fit(stage + 4 * m.Slot(0)), "one-piece fit");
   Check(store->GetStats().cache_bytes > 0 &&
@@ -389,7 +390,7 @@ void ReleaseKeepsHottest(int32_t* routes) {
   if (!store)
     return;
   Runner run{m, *store, routes};
-  const uint64_t stage = uint64_t{3000} * policy.prefetch_stage_rows;
+  const uint64_t stage = 2 * (uint64_t{3000} * policy.prefetch_stage_rows);
   Check(store->Fit(stage + 2 * m.Slot(0)) &&
             store->Fit(stage + 4 * m.Slot(0)) &&
             store->GetStats().cache_bytes == 4 * m.Slot(0),
@@ -428,7 +429,7 @@ void EvictionKeepsClass(int32_t* routes) {
   if (!store)
     return;
   Runner run{m, *store, routes};
-  const uint64_t stage = uint64_t{3072} * policy.prefetch_stage_rows;
+  const uint64_t stage = StageBytes(policy, m, uint64_t{3072});
   Check(store->Fit(stage + 2 * m.Slot(1)) &&
             store->Fit(stage + policy.cache_limit_bytes) &&
             store->GetStats().cache_bytes == policy.cache_limit_bytes,
@@ -466,7 +467,7 @@ void EvictionFollowsBatch(int32_t* routes) {
   if (!store)
     return;
   Runner run{m, *store, routes};
-  const uint64_t stage = uint64_t{3072} * policy.prefetch_stage_rows;
+  const uint64_t stage = StageBytes(policy, m, uint64_t{3072});
   Check(store->Fit(stage + 2 * m.Slot(1)) &&
             store->Fit(stage + policy.cache_limit_bytes) &&
             store->GetStats().cache_bytes == policy.cache_limit_bytes,
@@ -525,9 +526,10 @@ void CallerStream(int32_t* routes) {
   const auto stats = store->GetStats();
   Check(stats.bytes_read > 0 && stats.hits > 0 && stats.hits < stats.uses,
         "caller-stream hits and misses");
-  // The prefetch stage: each piece's widest layer, plus its margin.
-  const uint64_t stage = uint64_t{1200 + 700} * policy.prefetch_stage_rows +
-                         2 * uint64_t{m.layout.read_margin_bytes};
+  // The prefetch stages: each piece's widest layer, plus its margin.
+  const uint64_t stage =
+      2 * (uint64_t{1200 + 700} * policy.prefetch_stage_rows +
+           2 * uint64_t{m.layout.read_margin_bytes});
   Check(store->Fit(stage + 2 * m.Slot(0)), "caller-stream refit");
   Check(store->GetStats().cache_bytes <= 2 * m.Slot(0),
         "caller-stream fit counts the margin");
@@ -619,6 +621,46 @@ void PrefetchWindowWraps(int32_t* routes) {
         "prefetch-wrap first layer adopts");
 }
 
+void WidePrefetchHostStage(int32_t* routes) {
+  // A wide (prompt-scale) prefetch stages its experts in host memory: the
+  // batch that adopts it reads them there in place, and admits them into
+  // cache slots from there.
+  Model m(16, 2, {{3000, 1000}, {3000, 1000}});
+  Check(m.ok, "wide-prefetch fixture");
+  if (!m.ok)
+    return;
+  Policy policy;
+  policy.cache_limit_bytes = 16 * m.Slot(0);
+  policy.sweep_tokens = 4;
+  policy.log_tag = "expert_stream_test";
+  auto store = Store::Create(m.layout, policy);
+  Check(store != nullptr, "wide-prefetch create");
+  if (!store)
+    return;
+  Check(FitEmpty(*store), "wide-prefetch fit, then empty");
+  Runner run{m, *store, routes};
+  Check(run.Run(1, {0, 1}), "wide-prefetch previous layer");
+  const int32_t experts[] = {4, 5, 6, 7};
+  Check(
+      store->Prefetch(0, experts, 4, /*wide=*/true) && WaitForPrefetch(*store),
+      "wide-prefetch submits");
+  const std::vector<int32_t> batch{4, 5, 6, 7, 5, 4, 7, 6};
+  const auto before = store->GetStats();
+  Check(run.Run(0, batch) && store->GetStats().prefetch_bytes ==
+                                 before.prefetch_bytes + 4 * (3000 + 1000),
+        "wide-prefetch adopts");
+  std::vector<const void*> rows(16);
+  hipPointerAttribute_t attributes{};
+  Check(hipMemcpy(rows.data(), run.tables[0], rows.size() * sizeof(void*),
+                  hipMemcpyDeviceToHost) == hipSuccess &&
+            hipPointerGetAttributes(&attributes, rows[4]) == hipSuccess &&
+            attributes.type == hipMemoryTypeHost,
+        "wide-prefetch rows sit in host memory");
+  const auto adopted = store->GetStats();
+  Check(run.Run(0, batch) && store->GetStats().hits == adopted.hits + 8,
+        "wide-prefetch admits from the host stage");
+}
+
 void InvalidLayouts() {
   Policy policy;
   policy.log_tag = "expert_stream_test";
@@ -657,7 +699,7 @@ void TeardownSettlesReleasedRanges() {
   Check(store != nullptr, "teardown create");
   if (!store)
     return;
-  const uint64_t stage = uint64_t{3000} * policy.prefetch_stage_rows;
+  const uint64_t stage = 2 * (uint64_t{3000} * policy.prefetch_stage_rows);
   Check(store->Fit(stage + 2 * m.Slot(0)) && store->GetStats().cache_bytes > 0,
         "teardown fit");
   Check(store->Release(1) > 0 && store->GetStats().cache_bytes == 0,
@@ -696,7 +738,7 @@ void NewRangeSettlesFirst() {
   Check(store != nullptr, "new range create");
   if (!store)
     return;
-  const uint64_t stage = uint64_t{3000} * policy.prefetch_stage_rows;
+  const uint64_t stage = 2 * (uint64_t{3000} * policy.prefetch_stage_rows);
   Check(store->Fit(stage + 2 * m.Slot(0)) && store->GetStats().cache_bytes > 0,
         "new range fit");
   Check(gufo::mem::RemapBarrier::Stats().settles > settles,
@@ -722,7 +764,7 @@ void FailedRegrowthBacksOff(int32_t* routes) {
   if (!store)
     return;
   Runner run{m, *store, routes};
-  const uint64_t stage = uint64_t{3000} * policy.prefetch_stage_rows;
+  const uint64_t stage = 2 * (uint64_t{3000} * policy.prefetch_stage_rows);
   Check(store->Fit(stage + 4 * m.Slot(0)) && store->Release(1) > 0 &&
             store->Restore() > 0,
         "back-off release and restore");
@@ -778,7 +820,7 @@ void NewClassWaitsForBackOff() {
     gufo::mem::FreeAddresses(range, gufo::mem::kPageBytes,
                              RemapBarrier::Stamp());
   const auto before = RemapBarrier::Stats().unflushed;
-  const uint64_t stage = uint64_t{5000} * policy.prefetch_stage_rows;
+  const uint64_t stage = 2 * (uint64_t{5000} * policy.prefetch_stage_rows);
   (void)store->Fit(stage + 4 * m.Slot(1));
   Check(store->GetStats().cache_bytes == 0, "new class fit maps nothing");
   Check(RemapBarrier::Stats().unflushed - before == 1,
@@ -842,6 +884,7 @@ int main() {
   ReleaseKeepsHottest(routes);
   EvictionKeepsClass(routes);
   EvictionFollowsBatch(routes);
+  WidePrefetchHostStage(routes);
   CallerStream(routes);
   FailedPrepareCachesNothing(routes);
   PrefetchWindowWraps(routes);
