@@ -327,6 +327,7 @@ struct ReadTask {
   /* The destination is the host prefetch stage, which the device reads in
    * place: a CPU copy, not an upload queued behind the device's kernels. */
   bool host = false;
+  uint8_t piece = 0;  // the projection a prefetch task reads
 };
 
 /* A recorded router prediction: the ids live in caller-owned pinned memory
@@ -357,6 +358,11 @@ struct PrefetchJob {
   std::atomic<bool> failed{false};
   uint32_t layer = 0;
   uint64_t window = 0;  // the prediction window it was built for
+  /* Its rows in the window's stage half: the first, and how many of the
+   * half's rows it uses (a later prediction merged in takes the next). */
+  uint32_t base_row = 0;
+  uint32_t used_rows = 0;
+  uint32_t half_rows = 0;
   /* A prefill-scale prediction; only a batch-scale prepare adopts it, so a
    * decode step never inherits a whole-prompt expert set. */
   bool wide = false;
@@ -546,17 +552,61 @@ public:
    * evaluation overtook while it was built never starts: its half may hold
    * the rows the current layer's kernels are reading. */
   bool SubmitPrefetch(std::shared_ptr<PrefetchJob> job,
-                      const std::atomic<uint64_t>& expected) {
+                      const std::atomic<uint64_t>& expected,
+                      const std::array<uint64_t, kMaxPieces>& stride) {
     std::unique_lock lock(mutex_);
     // A submission racing a phase's job resolution is simply dropped: the
     // prediction is best effort, and adopting half-resolved state is unsound.
     if (stopping_ || resolving_ || !job || job->tasks.empty() ||
         job->window != expected.load(std::memory_order_acquire))
       return false;
+    /* A wide job for the window a queued or running wide job targets (a
+     * later slice of the same prompt pass) adds its new experts to that job,
+     * in the half's next free rows, instead of replacing the reads it has
+     * done or queued. The window check above holds the mutex Resolve takes,
+     * so a merge ends before the job is adopted. */
+    const auto merges = [&](const std::shared_ptr<PrefetchJob>& into) {
+      return into && into->window == job->window && into->wide && job->wide &&
+             into->host == job->host && !into->failed.load();
+    };
+    const auto merge = [&](PrefetchJob& into) {
+      bool added = false;
+      for (uint32_t e : job->experts) {
+        if (into.task_count[e] != 0 || into.used_rows >= into.half_rows)
+          continue;
+        const uint32_t row = into.base_row + into.used_rows++;
+        const int64_t shift =
+            static_cast<int64_t>(row) - static_cast<int64_t>(job->row_of[e]);
+        into.row_of[e] = row;
+        into.task_begin[e] = static_cast<uint32_t>(into.tasks.size());
+        for (uint32_t i = job->task_begin[e];
+             i < job->task_begin[e] + job->task_count[e]; ++i) {
+          ReadTask task = job->tasks[i];
+          task.destination += shift * static_cast<int64_t>(stride[task.piece]);
+          task.job_bytes = &into.bytes;
+          task.job_failed = &into.failed;
+          into.tasks.push_back(task);
+        }
+        into.task_count[e] = job->task_count[e];
+        into.experts.push_back(e);
+        added = true;
+      }
+      return added;
+    };
     if (demand_) {
-      // Submitted mid-phase: run right after it, replacing any queued job
-      // (a queued job has not run, so nothing is wasted).
-      pending_ = std::move(job);
+      // Submitted mid-phase: run right after it, merged into or replacing
+      // any queued job (a queued job has not run, so nothing is wasted).
+      if (merges(pending_))
+        (void)merge(*pending_);
+      else
+        pending_ = std::move(job);
+      return true;
+    }
+    if (pf_run_ && merges(pf_)) {
+      if (merge(*pf_)) {
+        ++wake_;
+        start_.notify_all();
+      }
       return true;
     }
     if (pf_run_) {
@@ -683,7 +733,8 @@ private:
       seen = wake_;
       lock.unlock();
       for (;;) {
-        const ReadTask* task = nullptr;
+        /* A copy: a merge may grow the running job's tasks meanwhile. */
+        ReadTask task{};
         bool demand = false;
         {
           std::lock_guard lock(mutex_);
@@ -691,7 +742,7 @@ private:
             return;
           if (demand_) {
             if (demand_next_ < demand_->size()) {
-              task = &(*demand_)[demand_next_++];
+              task = (*demand_)[demand_next_++];
               demand = true;
             } else {
               /* Park once per phase: a worker that joined the phase from a
@@ -704,14 +755,14 @@ private:
               break;
             }
           } else if (pf_run_ && !pf_stop_ && pf_next_ < pf_->tasks.size()) {
-            task = &pf_->tasks[pf_next_++];
+            task = pf_->tasks[pf_next_++];
             demand = false;
             ++pf_inflight_;
           } else {
             break;
           }
         }
-        const bool ok = device_ok && RunTask(*task, index);
+        const bool ok = device_ok && RunTask(task, index);
         std::lock_guard lock(mutex_);
         if (demand) {
           // Adopted prefetch tails carry job pointers but belong to the
@@ -720,8 +771,8 @@ private:
             phase_failed_.store(true);
         } else {
           --pf_inflight_;
-          if (!ok && task->job_failed)
-            task->job_failed->store(true);
+          if (!ok && task.job_failed)
+            task.job_failed->store(true);
           if (pf_stop_ && pf_inflight_ == 0)
             pf_idle_.notify_all();
         }
@@ -2054,8 +2105,10 @@ void append_expert_tasks(const Store::Impl* store, uint32_t layer, uint32_t row,
                       (host ? store->host_stage[p] : store->stage[1][p]) +
                           (uint64_t)row * store->stage_stride[p],
                       tasks);
-    for (size_t t = first; t < tasks.size(); ++t)
+    for (size_t t = first; t < tasks.size(); ++t) {
       tasks[t].host = host;
+      tasks[t].piece = static_cast<uint8_t>(p);
+    }
   }
 }
 
@@ -2080,6 +2133,8 @@ std::shared_ptr<PrefetchJob> build_prefetch_job(
   const uint32_t half =
       (job->host ? store->host_stage_rows : store->device_stage_rows) / 2;
   const uint32_t base = window_half(window) * half;
+  job->base_row = base;
+  job->half_rows = half;
   /* A job wider than its half keeps the experts the most predicted routes
    * use; the kept experts still read in id order. */
   std::vector<uint8_t> wanted(n_expert, 0);
@@ -2107,6 +2162,7 @@ std::shared_ptr<PrefetchJob> build_prefetch_job(
         static_cast<uint32_t>(job->tasks.size()) - job->task_begin[e];
     job->experts.push_back(e);
   }
+  job->used_rows = used;
   if (job->tasks.empty())
     return nullptr;
   for (ReadTask& task : job->tasks) {
@@ -2664,7 +2720,8 @@ bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
       build_prefetch_job(store, window, want, wide);
   if (!job)
     return false;
-  return store->readers->SubmitPrefetch(std::move(job), store->pf_window);
+  return store->readers->SubmitPrefetch(std::move(job), store->pf_window,
+                                        store->stage_stride);
 }
 
 }  // namespace
@@ -2688,11 +2745,14 @@ bool Store::Predict(uint32_t layer, hipEvent_t done, const int32_t* ids,
   if (!done || !ids || !count || layer >= store->n_layer)
     return false;
   std::lock_guard lock(store->pred_mutex);
-  if (store->pred_stopping || store->pred_queue.size() >= 4)
+  /* A prompt pass may send a wide prediction per slice of one layer, and
+   * each merges into that layer's job; narrow ones keep one per layer. */
+  if (store->pred_stopping || store->pred_queue.size() >= (wide ? 8u : 4u))
     return false;
-  for (const Prediction& pending : store->pred_queue)
-    if (pending.layer == layer)
-      return false;
+  if (!wide)
+    for (const Prediction& pending : store->pred_queue)
+      if (pending.layer == layer)
+        return false;
   store->pred_queue.push_back({done, layer, ids, count, wide});
   store->pred_cv.notify_one();
   return true;

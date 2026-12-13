@@ -213,9 +213,10 @@ public:
    * anything. The reads run only while no demand phase does; the next
    * Prepare for the layer adopts what is still pending, and any other drops
    * it. `wide` marks a prefill-scale expert set, which only a batch of at
-   * least sweep_tokens adopts. Best effort: false when the layer is not the
-   * next Prepare's target, has no uncached listed experts, or the job was
-   * refused. */
+   * least sweep_tokens adopts; a wide set for the layer of a wide job not
+   * yet adopted adds its new experts to that job. Best effort: false when the
+   * layer is not the next Prepare's target, has no uncached listed experts, or
+   * the job was refused. */
   bool Prefetch(uint32_t layer, const int32_t* experts, uint32_t count,
                 bool wide = false);
 
