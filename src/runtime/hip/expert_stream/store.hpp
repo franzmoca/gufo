@@ -123,17 +123,19 @@ struct Stats {
  * id rows keep their route positions: hit_ids holds the resident experts
  * with misses as -1, miss_ids the read experts with hits as -1, so a launch
  * over one array zeroes exactly the rows the other launch fills. table[p]
- * is the layer's device [experts] array of piece p's weight bases (a cache
- * slot or the stage row a read just filled), so kernels read cached experts
- * without a staging copy. */
+ * is the layer's [experts] array of piece p's weight bases (a cache slot or
+ * the stage row a read just filled), so kernels read cached experts without
+ * a staging copy. The rows and tables are memory the device reads: device
+ * memory, or coherent host memory where the device's memory is the host's
+ * (an APU). */
 struct Overlap {
   uint32_t layer = 0;
-  uint32_t rows = 0;                  // n_tokens * top_k route rows
-  uint32_t miss_rows = 0;             // rows served by reads this call
-  const int32_t* hit_ids = nullptr;   // device rows; null unless the batch both
-                                      // hits and misses within the split size
-  const int32_t* miss_ids = nullptr;  // as hit_ids
-  const void* const* table = nullptr;  // [pieces] device tables
+  uint32_t rows = 0;       // n_tokens * top_k route rows
+  uint32_t miss_rows = 0;  // rows served by reads this call
+  /* Null unless the batch both hits and misses within the split size. */
+  const int32_t* hit_ids = nullptr;
+  const int32_t* miss_ids = nullptr;   // as hit_ids
+  const void* const* table = nullptr;  // [pieces] device-read tables
 };
 
 class Store {
@@ -190,8 +192,8 @@ public:
   uint64_t FloorBytes() const;
 
   /* Routes are device [n_tokens][top_k]; -1 marks a dropped row. On success
-   * tables[0..pieces) hold the layer's device tables, valid until the next
-   * call. Calls are serialized.
+   * tables[0..pieces) hold the layer's tables (as Overlap::table), valid
+   * until the next call. Calls are serialized.
    *
    * `stream` is the caller's: Prepare reads the routes once the work queued
    * on it before the call has run (so that work may still read the previous

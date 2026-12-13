@@ -16,6 +16,7 @@
 
 #include "src/platform/os/mapped_file.hpp"
 #include "src/platform/os/os_info.hpp"
+#include "src/platform/os/pages.hpp"
 #include "src/runtime/hip/address_space.hpp"
 #include "src/runtime/hip/expert_stream/store.hpp"
 #include "src/runtime/hip/remap_barrier_device.hpp"
@@ -290,6 +291,15 @@ void FusedLayout(int32_t* routes) {
               miss == std::vector<int32_t>{-1, -1, -1, -1, 50, 51, 52, -1} &&
               seen[0] == run.tables[0] && seen[1] == run.tables[1],
           "fused split rows");
+    // Where the device's memory is the host's, the kernels read the tables
+    // and rows in place: no upload stands between them and the host.
+    hipPointerAttribute_t table{}, rows{};
+    Check(
+        !gufo::platform::DevicePagesUseHostMemory() ||
+            (hipPointerGetAttributes(&table, run.tables[0]) == hipSuccess &&
+             hipPointerGetAttributes(&rows, info.hit_ids) == hipSuccess &&
+             table.type == hipMemoryTypeHost && rows.type == hipMemoryTypeHost),
+        "fused tables and rows in host memory on an APU");
   }
   // A smaller layer's experts share the larger slots once the cache is full,
   // and every layer reads from its own file.

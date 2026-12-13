@@ -889,7 +889,12 @@ struct Store::Impl {
    * their pinned staging. A layer's table is uploaded only when it changes,
    * which a warm cache almost never does; the uploads are asynchronous, as
    * the next prepare's routes copy (blocking, or after a routes_ready event
-   * recorded behind them) orders them before any mirror is rewritten. */
+   * recorded behind them) orders them before any mirror is rewritten.
+   * When the device's memory is the host's (an APU), the mirrors and the
+   * split staging are coherent and the kernels read them in place: the same
+   * routes wait orders every kernel that read them before a rewrite, and no
+   * upload runs. */
+  bool coherent = false;
   std::array<const uint8_t**, kMaxPieces> table_host{};
   std::array<const uint8_t**, kMaxPieces> table{};
   uint64_t table_entries = 0;  // n_layer * n_expert
@@ -1581,10 +1586,14 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
     store->emergency_row_bytes += max_bytes[p];
   /* The second stage set (prefetch) is allocated lazily, after the startup
    * seed has taken its memory, so it never shrinks the resident set. */
+  store->coherent = platform::DevicePagesUseHostMemory();
+  const unsigned int host_flags =
+      store->coherent ? hipHostMallocCoherent : hipHostMallocDefault;
   for (uint32_t p = 0; p < store->n_pieces && ok; ++p)
-    ok = hipHostMalloc(reinterpret_cast<void**>(&store->table_host[p]),
-                       uint64_t{n_layer} * store->table_stride *
-                           sizeof(const uint8_t*)) == hipSuccess &&
+    ok = hipHostMalloc(
+             reinterpret_cast<void**>(&store->table_host[p]),
+             uint64_t{n_layer} * store->table_stride * sizeof(const uint8_t*),
+             host_flags) == hipSuccess &&
          hipMalloc(reinterpret_cast<void**>(&store->table[p]),
                    uint64_t{n_layer} * store->table_stride *
                        sizeof(const uint8_t*)) == hipSuccess &&
@@ -1601,7 +1610,8 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
     ok = hipMalloc(reinterpret_cast<void**>(&store->split),
                    2 * store->split_rows * sizeof(int32_t)) == hipSuccess &&
          hipHostMalloc(reinterpret_cast<void**>(&store->split_host),
-                       2 * store->split_rows * sizeof(int32_t)) == hipSuccess;
+                       2 * store->split_rows * sizeof(int32_t),
+                       host_flags) == hipSuccess;
   if (!ok) {
     gufo::server::Logger::LogFormatted(
         gufo::server::LogLevel::kError, tag,
@@ -2507,7 +2517,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
    * copy. An expert the batch does not route gets a row nothing reads. */
   const auto& src = store->source[layer];
   std::array<const uint8_t**, kMaxPieces> mirror{};
-  std::array<const uint8_t**, kMaxPieces> device_table{};
+  std::array<const uint8_t**, kMaxPieces> device_table{};  // what kernels read
   for (uint32_t p = 0; p < n_pieces; ++p) {
     mirror[p] = store->table_host[p] + uint64_t{layer} * store->table_stride;
     device_table[p] = store->table[p] + uint64_t{layer} * store->table_stride;
@@ -2534,12 +2544,19 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
       staged += src[p].bytes;
     }
   }
-  for (uint32_t p = 0; p < n_pieces; ++p)
-    if (changed[p] &&
-        hipMemcpyAsync(device_table[p], mirror[p],
-                       store->n_expert * sizeof(uint8_t*),
-                       hipMemcpyHostToDevice, stream) != hipSuccess)
-      return abandon();
+  if (store->coherent) {
+    // The kernels read the mirrors; their writes land before any launch.
+    std::atomic_thread_fence(std::memory_order_release);
+    for (uint32_t p = 0; p < n_pieces; ++p)
+      device_table[p] = mirror[p];
+  } else {
+    for (uint32_t p = 0; p < n_pieces; ++p)
+      if (changed[p] &&
+          hipMemcpyAsync(device_table[p], mirror[p],
+                         store->n_expert * sizeof(uint8_t*),
+                         hipMemcpyHostToDevice, stream) != hipSuccess)
+        return abandon();
+  }
   /* The hit and miss rows keep their route positions, each array holding -1
    * for the other's experts, so one launch over either array leaves exactly
    * the other launch's rows to fill. */
@@ -2565,12 +2582,18 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
         hit[i] = is_miss ? -1 : id;  // a dropped slot stays -1 in both
         miss[i] = is_miss ? id : -1;
       }
-      info.hit_ids = store->split;
-      info.miss_ids = store->split + n_routes;
-      if (hipMemcpyAsync(store->split, store->split_host,
-                         2 * n_routes * sizeof(int32_t), hipMemcpyHostToDevice,
-                         stream) != hipSuccess)
-        return abandon();
+      if (store->coherent) {
+        std::atomic_thread_fence(std::memory_order_release);
+        info.hit_ids = store->split_host;
+        info.miss_ids = store->split_host + n_routes;
+      } else {
+        info.hit_ids = store->split;
+        info.miss_ids = store->split + n_routes;
+        if (hipMemcpyAsync(store->split, store->split_host,
+                           2 * n_routes * sizeof(int32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess)
+          return abandon();
+      }
     }
   }
   if (phase) {
