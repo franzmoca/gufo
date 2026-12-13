@@ -93,8 +93,13 @@ struct Policy {
   uint32_t recent_rows = 16;
   /* Batches of at least sweep_tokens adopt a prefill-scale prefetch. */
   uint32_t sweep_tokens = 1024;
-  uint32_t demand_stage_rows = 64;    // expert rows the demand stage holds
-  uint32_t prefetch_stage_rows = 96;  // rows of the two prefetch halves
+  uint32_t demand_stage_rows = 64;  // expert rows the demand stage holds
+  /* Rows of the two halves of the device prefetch stage, which decode-scale
+   * jobs use, and of the host stage of prompt-scale (wide) jobs, at most
+   * twice the experts per layer. Without the host stage, wide jobs use the
+   * device stage, which then takes the larger of the two. */
+  uint32_t prefetch_stage_rows = 32;
+  uint32_t wide_stage_rows = 256;
   /* A binary routing trace (see Store::Tracing) when nonempty. */
   std::string trace_path;
   /* Prefix of log lines and errors. */

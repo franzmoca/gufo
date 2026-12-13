@@ -210,7 +210,8 @@ defaults are the values measured on DeepSeek V4.1 Flash.
 | `recent_rows` | 16 | Rows whose experts a large batch admits once the cache is full |
 | `sweep_tokens` | 1,024 | Smallest batch that adopts a prefill-scale prefetch |
 | `demand_stage_rows` | 64 | Experts the demand stage holds |
-| `prefetch_stage_rows` | 96 | Experts the prefetch stage holds, in two halves |
+| `prefetch_stage_rows` | 32 | Experts the device prefetch stage of decode-scale jobs holds, in two halves |
+| `wide_stage_rows` | 256 | Experts the host prefetch stage of prompt-scale jobs holds, in two halves, at most twice the experts per layer |
 | `trace_path`, `log_tag` | | Routing trace and log prefix |
 
 `seed_uses` is low so that experts cached from the ranking give way to the

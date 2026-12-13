@@ -204,6 +204,15 @@ bool DevicePages() {
 // A grant large enough that cache_limit_bytes alone bounds the cache.
 constexpr uint64_t kAmpleGrant = uint64_t{1} << 40;
 
+// The prefetch stages a grant pays first: the device stage of decode-scale
+// jobs and the host stage of prompt-scale ones, each piece's rows as wide as
+// its widest layer, with the read margin once per piece and stage.
+uint64_t StageBytes(const Policy& policy, const Model& m, uint64_t row_bytes) {
+  const uint64_t wide = std::min(policy.wide_stage_rows, 2 * m.layout.experts);
+  return row_bytes * (policy.prefetch_stage_rows + wide) +
+         2 * uint64_t{m.layout.pieces} * m.layout.read_margin_bytes;
+}
+
 // Fit fills the cache; the checks of cold misses, admission and eviction
 // start from an empty one that misses refill.
 bool FitEmpty(Store& store) {
@@ -327,10 +336,9 @@ void OnePieceLayout(int32_t* routes) {
             store->GetStats().cache_bytes == 0,
         "one-piece nothing cached before fit");
   Check(store->Release(1) == 0, "one-piece release needs a grant");
-  // A grant takes the prefetch stages first (the device stage and the host
-  // stage of prompt-scale jobs, of the same size), bounds the cache, and
-  // fills the room left from the ranking, outside the statistics.
-  const uint64_t stage = 2 * (uint64_t{3000} * policy.prefetch_stage_rows);
+  // A grant takes the prefetch stages first, bounds the cache, and fills the
+  // room left from the ranking, outside the statistics.
+  const uint64_t stage = StageBytes(policy, m, uint64_t{3000});
   const auto before = store->GetStats();
   Check(store->Fit(stage + 4 * m.Slot(0)), "one-piece fit");
   Check(store->GetStats().cache_bytes > 0 &&
@@ -390,7 +398,7 @@ void ReleaseKeepsHottest(int32_t* routes) {
   if (!store)
     return;
   Runner run{m, *store, routes};
-  const uint64_t stage = 2 * (uint64_t{3000} * policy.prefetch_stage_rows);
+  const uint64_t stage = StageBytes(policy, m, uint64_t{3000});
   Check(store->Fit(stage + 2 * m.Slot(0)) &&
             store->Fit(stage + 4 * m.Slot(0)) &&
             store->GetStats().cache_bytes == 4 * m.Slot(0),
@@ -526,10 +534,7 @@ void CallerStream(int32_t* routes) {
   const auto stats = store->GetStats();
   Check(stats.bytes_read > 0 && stats.hits > 0 && stats.hits < stats.uses,
         "caller-stream hits and misses");
-  // The prefetch stages: each piece's widest layer, plus its margin.
-  const uint64_t stage =
-      2 * (uint64_t{1200 + 700} * policy.prefetch_stage_rows +
-           2 * uint64_t{m.layout.read_margin_bytes});
+  const uint64_t stage = StageBytes(policy, m, uint64_t{1200 + 700});
   Check(store->Fit(stage + 2 * m.Slot(0)), "caller-stream refit");
   Check(store->GetStats().cache_bytes <= 2 * m.Slot(0),
         "caller-stream fit counts the margin");
@@ -699,7 +704,7 @@ void TeardownSettlesReleasedRanges() {
   Check(store != nullptr, "teardown create");
   if (!store)
     return;
-  const uint64_t stage = 2 * (uint64_t{3000} * policy.prefetch_stage_rows);
+  const uint64_t stage = StageBytes(policy, m, uint64_t{3000});
   Check(store->Fit(stage + 2 * m.Slot(0)) && store->GetStats().cache_bytes > 0,
         "teardown fit");
   Check(store->Release(1) > 0 && store->GetStats().cache_bytes == 0,
@@ -738,7 +743,7 @@ void NewRangeSettlesFirst() {
   Check(store != nullptr, "new range create");
   if (!store)
     return;
-  const uint64_t stage = 2 * (uint64_t{3000} * policy.prefetch_stage_rows);
+  const uint64_t stage = StageBytes(policy, m, uint64_t{3000});
   Check(store->Fit(stage + 2 * m.Slot(0)) && store->GetStats().cache_bytes > 0,
         "new range fit");
   Check(gufo::mem::RemapBarrier::Stats().settles > settles,
@@ -764,7 +769,7 @@ void FailedRegrowthBacksOff(int32_t* routes) {
   if (!store)
     return;
   Runner run{m, *store, routes};
-  const uint64_t stage = 2 * (uint64_t{3000} * policy.prefetch_stage_rows);
+  const uint64_t stage = StageBytes(policy, m, uint64_t{3000});
   Check(store->Fit(stage + 4 * m.Slot(0)) && store->Release(1) > 0 &&
             store->Restore() > 0,
         "back-off release and restore");
@@ -820,7 +825,7 @@ void NewClassWaitsForBackOff() {
     gufo::mem::FreeAddresses(range, gufo::mem::kPageBytes,
                              RemapBarrier::Stamp());
   const auto before = RemapBarrier::Stats().unflushed;
-  const uint64_t stage = 2 * (uint64_t{5000} * policy.prefetch_stage_rows);
+  const uint64_t stage = StageBytes(policy, m, uint64_t{5000});
   (void)store->Fit(stage + 4 * m.Slot(1));
   Check(store->GetStats().cache_bytes == 0, "new class fit maps nothing");
   Check(RemapBarrier::Stats().unflushed - before == 1,

@@ -356,7 +356,8 @@ int main() {
         "wide prefetch submits and drains");
     stats = ds41_expert_store_get_stats(store);
     const uint64_t demand_only = stats.bytes_read;
-    constexpr uint32_t kHalf = 48;  // one parity half of the compact stage
+    // One parity half of the host stage of wide jobs (Policy::wide_stage_rows).
+    constexpr uint32_t kHalf = 128;
     check(run(1, scan), "wide adoption stage bytes");
     stats = ds41_expert_store_get_stats(store);
     check(stats.bytes_read - demand_only == kHalf * kSlot &&

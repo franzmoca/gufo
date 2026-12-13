@@ -803,6 +803,8 @@ struct Store::Impl {
    * so a wide job's reads would mostly land after the prepare that adopts
    * it. Null when the allocation fails: wide jobs then use stage[1]. */
   std::array<uint8_t*, kMaxPieces> host_stage{};
+  uint32_t device_stage_rows = 0;  // rows of stage[1]
+  uint32_t host_stage_rows = 0;    // rows of host_stage, 0 without it
   bool stage_pairs = false;
   /* The only prediction window a concurrent prefetch submission may target:
    * the next prepare call's (window_of). Set by that call before its reads
@@ -1409,7 +1411,7 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
       layout.experts >= layout.top_k && layout.max_batch_tokens &&
       policy.demand_stage_rows &&
       (!layout.table_experts || layout.table_experts >= layout.experts) &&
-      policy.prefetch_stage_rows >= 2;
+      policy.prefetch_stage_rows >= 2 && policy.wide_stage_rows >= 2;
   for (const auto& pieces : layout.layers) {
     valid = valid && pieces.size() == layout.pieces;
     for (const Piece& piece : pieces)
@@ -1990,38 +1992,50 @@ bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
     if (!stage_bytes)
       return;
     *stage_bytes = 0;
-    for (uint32_t p = 0; p < store->n_pieces; ++p)
-      *stage_bytes +=
-          (bytes[p] * store->policy.prefetch_stage_rows + store->read_margin) *
-          (store->host_stage[0] ? 2 : 1);
+    for (uint32_t p = 0; p < store->n_pieces; ++p) {
+      *stage_bytes += bytes[p] * store->device_stage_rows + store->read_margin;
+      if (store->host_stage_rows)
+        *stage_bytes += bytes[p] * store->host_stage_rows + store->read_margin;
+    }
   };
   if (store->stage_pairs) {
     report();
     return true;
   }
   store->stage_stride = bytes;
+  const uint32_t wide_rows = std::max(
+      2u, std::min(store->policy.wide_stage_rows, 2 * store->n_expert));
+  bool host_ok = true;
+  for (uint32_t p = 0; p < store->n_pieces && host_ok; ++p)
+    host_ok = hipHostMalloc(reinterpret_cast<void**>(&store->host_stage[p]),
+                            bytes[p] * wide_rows + store->read_margin,
+                            hipHostMallocCoherent) == hipSuccess;
+  const auto free_host = [&] {
+    for (uint8_t*& row : store->host_stage) {
+      if (row)
+        (void)hipHostFree(row);
+      row = nullptr;
+    }
+  };
+  if (!host_ok)
+    free_host();
+  const uint32_t device_rows =
+      host_ok ? store->policy.prefetch_stage_rows
+              : std::max(store->policy.prefetch_stage_rows, wide_rows);
+  store->device_stage_rows = device_rows;
+  store->host_stage_rows = host_ok ? wide_rows : 0;
   for (uint32_t p = 0; p < store->n_pieces; ++p)
     if (hipMalloc(&store->stage[1][p],
-                  bytes[p] * store->policy.prefetch_stage_rows +
-                      store->read_margin) != hipSuccess) {
+                  bytes[p] * device_rows + store->read_margin) != hipSuccess) {
       for (uint32_t q = 0; q <= p; ++q) {
         if (store->stage[1][q])
           (void)hipFree(store->stage[1][q]);
         store->stage[1][q] = nullptr;
       }
+      report();  // the size it would take, as before a failure
+      free_host();
+      store->device_stage_rows = store->host_stage_rows = 0;
       return false;
-    }
-  bool host_ok = true;
-  for (uint32_t p = 0; p < store->n_pieces && host_ok; ++p)
-    host_ok = hipHostMalloc(reinterpret_cast<void**>(&store->host_stage[p]),
-                            bytes[p] * store->policy.prefetch_stage_rows +
-                                store->read_margin,
-                            hipHostMallocCoherent) == hipSuccess;
-  if (!host_ok)
-    for (uint8_t*& row : store->host_stage) {
-      if (row)
-        (void)hipHostFree(row);
-      row = nullptr;
     }
   store->stage_pairs = true;
   report();
@@ -2063,7 +2077,8 @@ std::shared_ptr<PrefetchJob> build_prefetch_job(
   /* Tasks are grouped per expert at a compact row of the window's half, so
    * a later prepare can adopt exactly the routed experts' reads; experts
    * beyond the half simply stay demand reads. */
-  const uint32_t half = store->policy.prefetch_stage_rows / 2;
+  const uint32_t half =
+      (job->host ? store->host_stage_rows : store->device_stage_rows) / 2;
   const uint32_t base = window_half(window) * half;
   /* A job wider than its half keeps the experts the most predicted routes
    * use; the kept experts still read in id order. */
