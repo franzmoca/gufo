@@ -109,11 +109,12 @@ struct Model {
   }
 };
 
-/* Every routed expert's pieces read back through the tables equal the
- * file's bytes. */
+/* Every routed expert's pieces [first, end) read back through the tables
+ * equal the file's bytes. */
 bool CheckTables(const Model& m, uint32_t layer,
-                 const std::vector<int32_t>& ids, const void* const* tables) {
-  for (uint32_t p = 0; p < m.layout.pieces; ++p) {
+                 const std::vector<int32_t>& ids, const void* const* tables,
+                 uint32_t first = 0, uint32_t end = UINT32_MAX) {
+  for (uint32_t p = first; p < std::min(end, m.layout.pieces); ++p) {
     std::vector<const uint8_t*> rows(m.layout.experts);
     if (!tables[p] ||
         hipMemcpy(rows.data(), tables[p], rows.size() * sizeof(rows[0]),
@@ -961,6 +962,58 @@ void LargeChunksReadBack(int32_t* routes) {
                store->GetStats().cache_bytes / 1048576.0);
 }
 
+void DeferredPieces(int32_t* routes) {
+  // Three pieces, as gate, up and down: a batch that defers its last piece
+  // returns with the first two read, and the third after WaitDeferred.
+  Model m(64, 2, {{3000, 3000, 1500}, {2000, 2000, 1000}});
+  Check(m.ok, "deferred fixture");
+  if (!m.ok)
+    return;
+  Policy policy;
+  policy.cache_limit_bytes = 32 * m.Slot(0);
+  policy.log_tag = "expert_stream_test";
+  auto store = Store::Create(m.layout, policy);
+  Check(store != nullptr, "deferred create");
+  if (!store)
+    return;
+  Check(FitEmpty(*store), "deferred fit, then empty");
+  const void* tables[gufo::expert_stream::kMaxPieces] = {};
+  const auto prepare = [&](uint32_t layer, const std::vector<int32_t>& ids,
+                           uint32_t eager) {
+    return hipMemcpy(routes, ids.data(), ids.size() * sizeof(int32_t),
+                     hipMemcpyHostToDevice) == hipSuccess &&
+           store->Prepare(layer, routes,
+                          static_cast<uint32_t>(ids.size() / m.layout.top_k),
+                          tables, nullptr, nullptr, nullptr, nullptr, eager);
+  };
+  const std::vector<int32_t> cold{3, 9, 17, 40};
+  Check(prepare(0, cold, 2) && CheckTables(m, 0, cold, tables, 0, 2),
+        "deferred eager pieces before the wait");
+  Check(store->WaitDeferred() && CheckTables(m, 0, cold, tables),
+        "deferred every piece after the wait");
+  Check(store->WaitDeferred(), "deferred wait without a deferred batch");
+  const auto admitted = store->GetStats();
+  Check(prepare(0, cold, 2) && CheckTables(m, 0, cold, tables) &&
+            store->GetStats().hits == admitted.hits + cold.size(),
+        "deferred misses admitted");
+  // The next Prepare finishes a deferred batch without a wait.
+  const std::vector<int32_t> next{5, 6, 7, 8};
+  Check(prepare(1, next, 2) && CheckTables(m, 1, next, tables, 0, 2),
+        "deferred second layer");
+  Check(prepare(0, {11, 12}, 2) && store->WaitDeferred() &&
+            CheckTables(m, 0, {11, 12}, tables),
+        "deferred prepare after a deferred batch");
+  const auto before = store->GetStats();
+  Check(prepare(1, next, 0) && CheckTables(m, 1, next, tables) &&
+            store->GetStats().hits == before.hits + next.size(),
+        "deferred batch admitted by the next prepare");
+  // Zero, or every piece, is a whole-batch prepare.
+  Check(prepare(1, {20, 21}, 0) && CheckTables(m, 1, {20, 21}, tables),
+        "deferred zero eager pieces");
+  Check(prepare(1, {22, 23}, 3) && CheckTables(m, 1, {22, 23}, tables),
+        "deferred every piece eager");
+}
+
 int main() {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0)
@@ -976,6 +1029,7 @@ int main() {
   WidePrefetchHostStage(routes);
   WidePrefetchMerges(routes);
   CallerStream(routes);
+  DeferredPieces(routes);
   FailedPrepareCachesNothing(routes);
   PrefetchWindowWraps(routes);
   HostRoutes();

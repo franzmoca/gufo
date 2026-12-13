@@ -17,6 +17,11 @@
 
 #include "src/platform/os/mapped_file.hpp"
 
+/* Defined while Store::Prepare takes eager_pieces and Store::WaitDeferred
+ * exists, so out-of-tree callers can use two-stage piece readiness when the
+ * store has it. */
+#define GUFO_EXPERT_STORE_EAGER_PIECES 1
+
 namespace gufo::expert_stream {
 
 /* Most pieces per expert: gate/up/down are three, a fused gate_up two, and a
@@ -203,12 +208,26 @@ public:
    * ordering. With routes_ready, an event recorded on `stream` once the
    * routes are written, the routes are read without waiting for work queued
    * after it; that work must not touch the expert stage, slots or tables.
-   * An overlap callback queues its work on `stream` too. */
+   * An overlap callback queues its work on `stream` too.
+   *
+   * With `eager_pieces` between 1 and pieces - 1, a batch with reads returns
+   * once pieces [0, eager_pieces) of its misses are in device memory, and
+   * the other pieces keep reading. Kernels that read only the eager pieces
+   * may run at once; before any kernel reads a later piece, the caller calls
+   * WaitDeferred on `stream`. The next Prepare, Expect, PredictFlush and Fit
+   * finish a deferred batch themselves. */
   bool Prepare(uint32_t layer, const int32_t* routes, uint32_t n_tokens,
                const void** tables,
                bool (*overlap)(void*, const Overlap*) = nullptr,
                void* overlap_context = nullptr,
-               hipEvent_t routes_ready = nullptr, hipStream_t stream = nullptr);
+               hipEvent_t routes_ready = nullptr, hipStream_t stream = nullptr,
+               uint32_t eager_pieces = 0);
+
+  /* Finishes a batch Prepare deferred: waits for its remaining reads,
+   * queues its admission copies on `stream` and lets prefetch resume. True
+   * when no batch is deferred; false when a read failed, in which case the
+   * layer's tables are cleared as after a failed Prepare. */
+  bool WaitDeferred(hipStream_t stream = nullptr);
 
   /* Queue a background read of the given uncached experts of `layer` into
    * the stage set the layer's next Prepare consumes, without displacing

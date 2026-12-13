@@ -1896,10 +1896,10 @@ bool moe(ds41_decoder* d, uint32_t il, uint32_t n) {
         return false;
       work.shared_done = true;
     }
-    if (!ds41_expert_store_prepare(
-            d->engine->expert_store, il, d->route_ids, n, &gate, &up, &down,
-            streamed_overlap, &work,
-            work.shared_done ? d->routes_ready : nullptr))
+    if (!ds41_expert_store_prepare(d->engine->expert_store, il, d->route_ids, n,
+                                   &gate, &up, &down, streamed_overlap, &work,
+                                   work.shared_done ? d->routes_ready : nullptr,
+                                   /*gate_up_first=*/true))
       return false;
     for (uint32_t lead = 1; d->tracing && lead <= kTraceLeads; ++lead) {
       uint32_t& rows_pred = d->trace_rows[il][lead - 1];
@@ -2047,6 +2047,9 @@ bool moe(ds41_decoder* d, uint32_t il, uint32_t n) {
                         (!small && gate_type == up_type);
   if (!mid_done && ds41_v41_swiglu(d->g6, d->u6, d->route_w, d->mid6, rows,
                                    DS41_N_FF_EXP, kSwigluLimit))
+    return false;
+  /* The down projections of the batch's misses may still be reading. */
+  if (streamed && !ds41_expert_store_wait_deferred(d->engine->expert_store))
     return false;
   /* Each (token, slot) row multiplies its own expert's down projection. */
   if (grouped) {

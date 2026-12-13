@@ -56,12 +56,21 @@ bool ds41_expert_store_fit_available(ds41_expert_store* store);
  * Engine evaluations are serialized, including joint verification. With
  * routes_ready, an event recorded on the null stream once the routes are
  * written, the routes are read without waiting for work queued after it;
- * that work must not touch the expert stage, slots or tables. */
+ * that work must not touch the expert stage, slots or tables. With
+ * gate_up_first, a batch with reads returns once its misses' gate and up
+ * are in device memory; ds41_expert_store_wait_deferred must run before any
+ * kernel reads the down table. */
 bool ds41_expert_store_prepare(
     ds41_expert_store* store, uint32_t layer, const int32_t* routes,
     uint32_t n_tokens, const void** gate, const void** up, const void** down,
     bool (*overlap)(void*, const ds41_expert_overlap*) = nullptr,
-    void* overlap_context = nullptr, hipEvent_t routes_ready = nullptr);
+    void* overlap_context = nullptr, hipEvent_t routes_ready = nullptr,
+    bool gate_up_first = false);
+
+/* Finishes the reads of a prepare that returned before its down
+ * projections; true when none is pending. Kernels queued on the null
+ * stream after it see the down weights. */
+bool ds41_expert_store_wait_deferred(ds41_expert_store* store);
 
 /* Queue a background read of the given uncached experts of `layer` into the
  * stage set the layer's next prepare consumes, without displacing anything.
