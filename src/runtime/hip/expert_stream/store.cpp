@@ -2397,7 +2397,10 @@ bool finish_deferred(Store::Impl* store, hipStream_t stream) {
   std::array<const uint8_t**, kMaxPieces> mirror{};
   for (uint32_t p = 0; p < n_pieces; ++p)
     mirror[p] = store->table_host[p] + uint64_t{layer} * store->table_stride;
+  /* As in prepare: the admission copies run on their own stream, and the
+   * next prepare waits for them before it reuses a stage row or slot. */
   bool admit_ok = true;
+  bool admitted = false;
   for (uint32_t e = 0; e < n_expert; ++e) {
     if (!store->missing[e] || store->placed[e])
       continue;
@@ -2408,8 +2411,10 @@ bool finish_deferred(Store::Impl* store, hipStream_t stream) {
     Slot& slot = store->slots[slot_id];
     uint8_t* dst = slot.data;
     for (uint32_t p = 0; p < n_pieces; ++p) {
+      admitted = true;
       if (hipMemcpyAsync(dst, mirror[p][e], src[p].bytes,
-                         hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                         hipMemcpyDeviceToDevice,
+                         store->admit_stream) != hipSuccess) {
         store->release(slot_id);
         admit_ok = false;
         break;
@@ -2421,6 +2426,14 @@ bool finish_deferred(Store::Impl* store, hipStream_t stream) {
     slot.layer = layer;
     slot.expert = e;
     store->entry(layer, e).slot = slot_id;
+  }
+  if (admitted) {
+    store->admit_pending =
+        hipEventRecord(store->admit_done, store->admit_stream) == hipSuccess;
+    // Without the event, wait here: the next call must not reuse the rows.
+    if (!store->admit_pending &&
+        hipStreamSynchronize(store->admit_stream) != hipSuccess)
+      admit_ok = false;
   }
   store->clock[layer] +=
       std::min<uint64_t>(store->deferred_n_tokens, store->policy.clock_rows);

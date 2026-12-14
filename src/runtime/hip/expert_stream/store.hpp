@@ -224,9 +224,10 @@ public:
                uint32_t eager_pieces = 0);
 
   /* Finishes a batch Prepare deferred: waits for its remaining reads,
-   * queues its admission copies on `stream` and lets prefetch resume. True
-   * when no batch is deferred; false when a read failed, in which case the
-   * layer's tables are cleared as after a failed Prepare. */
+   * queues its admission copies (on the store's own stream, as Prepare's)
+   * and lets prefetch resume. True when no batch is deferred; false when a
+   * read failed, in which case the layer's tables are cleared as after a
+   * failed Prepare. */
   bool WaitDeferred(hipStream_t stream = nullptr);
 
   /* Queue a background read of the given uncached experts of `layer` into
