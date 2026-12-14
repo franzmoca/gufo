@@ -2673,7 +2673,10 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
    * stage, all of them into its rows, in expert order. A batch with more
    * reads the experts it admits into their slots (no copy follows) and
    * gives the rows to the others; those past the rows fill free slots, as
-   * a scan does, or take a lent one. */
+   * a scan does, or take a lent one. With an expert-tails file every batch
+   * reads its admitted experts into their slots: each piece's head and tail
+   * already arrive as separate reads, and the stage-to-slot copy would
+   * follow on the device. */
   const uint32_t stage_rows = std::min(n_expert, policy.demand_stage_rows);
   std::vector<uint32_t>& stage_row = store->stage_row;
   std::vector<uint8_t*>& direct = store->direct;
@@ -2716,7 +2719,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
                   n_expert, nullptr);
     return false;
   };
-  if (demands > stage_rows)
+  if (demands > stage_rows || platform::FileValid(store->tail_file))
     for (uint32_t e = 0; e < store->n_expert; ++e)
       if (demand[e] && admit[e])
         (void)take(e, true);
