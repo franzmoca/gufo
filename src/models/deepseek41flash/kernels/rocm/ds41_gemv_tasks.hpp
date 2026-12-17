@@ -308,6 +308,45 @@ __device__ __forceinline__ void DecodeQ8_0(const std::uint8_t* block, bool odd,
   }
 }
 
+/// The nine words holding MXFP8 block t (33 bytes: an exponent byte, then 32
+/// E4M3 codes) of a word-aligned 256-value group.
+struct RawMxfp8 {
+  std::uint32_t r[9];
+};
+
+__device__ __forceinline__ RawMxfp8 LoadMxfp8(const std::uint8_t* group,
+                                              int t) {
+  const auto* words =
+      reinterpret_cast<const std::uint32_t*>(group + 33 * t - (t & 3));
+  const uint4 v0 = *reinterpret_cast<const uint4*>(words);
+  const uint4 v1 = *reinterpret_cast<const uint4*>(words + 4);
+  return {{v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, words[8]}};
+}
+
+/// Values 2^(e - 127) * code. A code's magnitude bits moved to the top of an
+/// FP32 mantissa and exponent read as its value times 2^-120, subnormal codes
+/// included.
+__device__ __forceinline__ void DecodeMxfp8(const RawMxfp8& raw, int t,
+                                            float (&w)[32]) {
+  const std::uint32_t skew = static_cast<std::uint32_t>(t & 3);
+  std::uint32_t b[9];
+#pragma unroll
+  for (int i = 0; i < 9; ++i) {
+    b[i] =
+        __builtin_amdgcn_alignbyte(i < 8 ? raw.r[i + 1] : 0U, raw.r[i], skew);
+  }
+  const int exponent = static_cast<int>(b[0] & 0xFFU) - 7;
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    const int at = i + 1;  // the exponent byte comes first
+    const auto code = static_cast<std::int32_t>(
+        static_cast<std::int8_t>(b[at / 4] >> (8 * (at % 4))));
+    const std::uint32_t bits =
+        (static_cast<std::uint32_t>(code) << 20) & 0x87F00000U;
+    w[i] = __builtin_ldexpf(__builtin_bit_cast(float, bits), exponent);
+  }
+}
+
 /// Q5_1 block (24 bytes, word aligned): d, m, 32 fifth bits, 16 nibble
 /// bytes; value i is d * q + m, low nibbles first (fifth bits 0-15), high
 /// nibbles second (bits 16-31).

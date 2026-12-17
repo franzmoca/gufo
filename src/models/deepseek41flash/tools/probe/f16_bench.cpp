@@ -14,7 +14,8 @@
  *   ds41_f16_bench [--type 19|29|16|17|22|18|39] [--counts FILE] [--line N]
  *                  [--reps N] [--tokens N] [--down-type 18|10|...]
  *                  [--tile-slots 64|128]
- *   ds41_f16_bench --type 13|14|8 --dense M,K[,GROUPS] [--tokens N] [--reps N]
+ *   ds41_f16_bench --type 13|14|8|43 --dense M,K[,GROUPS] [--tokens N] [--reps
+ * N]
  *                  [--x-half 1]
  *
  * --x-half 1 gives the FP16 kernel FP16 activations (as most model calls
@@ -138,8 +139,8 @@ std::vector<unsigned int> Counts(const char* path, int line, int tokens,
  * Q6_K or Q8_0). */
 int DenseBench(int type, int m, int k, int groups, int reps, int kTokens,
                bool x_half) {
-  const int block = type == 13 ? 176 : type == 14 ? 210 : 34;
-  const int values = type == 8 ? 32 : 256;
+  const int block = type == 13 ? 176 : type == 14 ? 210 : type == 43 ? 33 : 34;
+  const int values = type == 8 || type == 43 ? 32 : 256;
   std::mt19937 rng(7);
   std::vector<uint8_t> w(static_cast<std::size_t>(groups) * m * k / values *
                          block);
@@ -147,7 +148,10 @@ int DenseBench(int type, int m, int k, int groups, int reps, int kTokens,
     w[at] = static_cast<uint8_t>(rng());
   for (std::size_t at = 0; at < w.size(); at += block) {
     const uint16_t d = 0x2000 | (rng() & 0x03ff);
-    std::memcpy(&w[at + (type == 14 ? 208 : 0)], &d, 2);
+    if (type == 43)
+      w[at] = static_cast<uint8_t>(110 + (d & 7));
+    else
+      std::memcpy(&w[at + (type == 14 ? 208 : 0)], &d, 2);
     if (type == 13)
       std::memcpy(&w[at + 2], &d, 2);
   }

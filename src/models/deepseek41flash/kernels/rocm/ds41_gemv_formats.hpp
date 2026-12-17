@@ -229,6 +229,37 @@ struct Format<8> {  // Q8_0, eight 34-byte blocks per 256 values
     Accumulate4<32>(acc, w, p0, p1, p2, p3);
   }
 };
+template<>
+struct Format<43> {  // MXFP8, eight 33-byte blocks per 256 values
+  static constexpr int kBlockBytes = 264;
+  static constexpr int kTasks = 8;
+  using SplitRaw = RawMxfp8;
+  static __device__ __forceinline__ SplitRaw LoadSplit(const uint8_t* b,
+                                                       int t) {
+    return LoadMxfp8(b, t);
+  }
+  static __device__ __forceinline__ void DecodeSplit(const SplitRaw& raw, int t,
+                                                     float (&w)[32]) {
+    DecodeMxfp8(raw, t, w);
+  }
+  static __device__ __forceinline__ void Decode(const uint8_t* b, int t,
+                                                float (&w)[32]) {
+    DecodeMxfp8(LoadMxfp8(b, t), t, w);
+  }
+  static __device__ __forceinline__ float Dot(float acc, const float (&w)[32],
+                                              int t, const float* x) {
+    return Format<8>::Dot(acc, w, t, x);
+  }
+  static __device__ __forceinline__ void Dot4(float* acc, const float (&w)[32],
+                                              int t, const float* x0,
+                                              uint64_t x_stride) {
+    Format<8>::Dot4(acc, w, t, x0, x_stride);
+  }
+};
+
+/* Formats whose task is one whole 32-value block of nine words. */
+template<int kType>
+inline constexpr bool kByteBlocks = kType == 8 || kType == 43;
 
 }  // namespace
 
