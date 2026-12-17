@@ -443,13 +443,23 @@ public:
     }
   }
   [[nodiscard]] const vision::Prompt* images() const { return images_.get(); }
-  const float* Embedding(vision::Encoder& encoder, std::size_t index) {
+  /// `on_demand` keeps the encoder's weights only from the prompt's first
+  /// image to its last: the expert cache has the memory otherwise.
+  const float* Embedding(vision::Encoder& encoder, std::size_t index,
+                         bool on_demand) {
     auto& embedding = embeddings_[index];
     if (!embedding) {
       const auto& image = images_->images.at(index);
-      embedding = wide_->WithRoom(
-          vision::Encoder::ScratchBytes(image.grid), "image_encode",
-          [&] { return encoder.Encode(*image.pixels, image.grid); });
+      std::uint64_t bytes = vision::Encoder::ScratchBytes(image.grid);
+      if (encoder.ResidentBytes() == 0)
+        bytes += encoder.WeightBytes();
+      embedding = wide_->WithRoom(bytes, "image_encode", [&] {
+        auto encoded = encoder.Encode(*image.pixels, image.grid);
+        // Before the cache takes its memory back; images encode in order.
+        if (on_demand && index + 1 == images_->images.size())
+          encoder.Unload();
+        return encoded;
+      });
     }
     return embedding->data();
   }
@@ -905,10 +915,15 @@ public:
           throw std::invalid_argument(
               "DeepSeek V4.1 image input has no encoder");
         }
-        spans.push_back({image.offset, image.grid.Tokens(),
-                         deepseek.Embedding(*vision_, i)});
+        spans.push_back(
+            {image.offset, image.grid.Tokens(),
+             deepseek.Embedding(*vision_, i, model_->StreamsExperts())});
       }
     }
+    // A request that ended between its images left the weights loaded.
+    if (!deepseek.images() && vision_ && vision_->ResidentBytes() != 0 &&
+        model_->StreamsExperts())
+      vision_->Unload();
     // The next step's tokens, whose Engram rows this step reads ahead. A step
     // ending at a cache frontier continues into the host's lookahead; a step
     // with image rows reads its own.
@@ -1483,16 +1498,18 @@ private:
   hip::ResidentLoraFactors lora_factors_;
 };
 
-// Hashes and uploads the sidecar at load, so the first image request pays
-// neither.
-void PrepareVision(vision::Encoder& encoder) {
+// Hashes the sidecar at load and uploads it, so the first image request pays
+// neither. Over streamed experts the weights load with each request's images
+// instead (DeepSeekTextRunnerState::Embedding).
+void PrepareVision(vision::Encoder& encoder, bool on_demand) {
   using Clock = std::chrono::steady_clock;
   using Milliseconds = std::chrono::duration<double, std::milli>;
   const auto started = Clock::now();
   (void)encoder.identity();
   const auto hashed = Clock::now();
   try {
-    encoder.Upload();
+    if (!on_demand)
+      encoder.Upload();
   } catch (const std::exception& e) {
     throw std::runtime_error(
         std::string("could not upload the DeepSeek V4.1 vision sidecar: ") +
@@ -1634,7 +1651,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
         set_error(routing_error);
         return nullptr;
       }
-      PrepareVision(*vision);
+      PrepareVision(*vision, model->StreamsExperts());
     }
     std::size_t ram_share = 0;
     if (model->StreamsExperts()) {

@@ -51,9 +51,13 @@ public:
   /// SHA-256 of the whole sidecar, computed once.
   [[nodiscard]] const std::string& identity() const;
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
-  /// Upload the weights now instead of in the first Encode. Repeated calls
-  /// keep the existing upload.
+  /// Uploads the weights now, to stay: an Encode that finds none uploads them
+  /// itself, as memory to Unload soon. Repeated calls keep the upload.
   void Upload();
+  /// Frees the uploaded weights; the next Upload or Encode brings them back.
+  void Unload();
+  /// What Upload allocates, uploaded or not.
+  [[nodiscard]] std::size_t WeightBytes() const noexcept;
   /// GPU and pinned memory one Encode of `grid` allocates beside the
   /// weights, the returned embedding included.
   [[nodiscard]] static std::uint64_t ScratchBytes(const ImageGrid& grid);
