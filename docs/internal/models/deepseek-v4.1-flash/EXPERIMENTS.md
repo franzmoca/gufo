@@ -340,6 +340,17 @@ Rejected or not taken:
   slower than main because the cache holds less: decode no longer prefetches
   (69 against 152 GiB prefetched over the run, 92.5% against 94.2% route
   hits), while each of those requests decodes 1.2-2.7 s faster.
+- Eviction credit for near misses, replayed on two decode routing traces
+  (streamed 1214 `UD-IQ2_XXS`, the default and a 56 GiB cache): partial uses
+  for the experts the router prediction ranks 7-12 remove at most 1.3% and
+  2.8% of the misses; Belady's optimum removes 59% and 53%.
+- Launching each missed expert when its own read lands, instead of all after
+  the last: bounded on the same traces at 0.23 ms of a 97 ms round with the
+  default cache and 1.56 ms of 127 ms with 56 GiB.
+- Filling the cache at start from recorded usage: with each of six prompts
+  held out, usage counts of the other five (about 600 rounds) changed the
+  first 40 rounds' misses by -3% to +11% against the built-in ranking. A
+  longer history is untested.
 - Routed LoRA updates summed per token in decode: 5.8 → 16.6 us per launch, as
   one longer block replaces six concurrent ones. Prefill keeps the sum.
 - Routed experts' gate/up and down projection chained in one launch like the
