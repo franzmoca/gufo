@@ -1089,6 +1089,15 @@ bool linear_raw(uint32_t type, const void* p, uint32_t rows, uint32_t k,
     return false;
   switch (type) {
     case DS41_TENSOR_BF16:
+      /* A matrix past the 32 MiB last-level cache (a lossless build's output
+       * head) reads each weight once per batch: the per-row kernel would fetch
+       * it from memory again for every row. */
+      if (n <= decode_rows && k % 256 == 0 &&
+          (uint64_t)rows * k * sizeof(uint16_t) > 32u << 20)
+        return ds41_v41_gemv(
+                   (int)type, p, x, out, rows, k, 0,
+                   gemv_slices(type, slice_rows ? slice_rows : rows, k), n, k,
+                   rows) == 0;
       /* Decode batches keep the per-row kernel: from 16 rows WMMA tiles take
        * over. */
       if (n > kDecodeRows && n <= decode_rows) {
