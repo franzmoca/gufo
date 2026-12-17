@@ -753,7 +753,8 @@ bool ds41_dspark_prepare_head(ds41_engine* engine) {
   if (rows != DS41_N_VOCAB || k != kDim || k % 256 != 0)
     return false;
   if (type != DS41_TENSOR_Q8_0 && type != DS41_TENSOR_Q4_K &&
-      type != DS41_TENSOR_Q5_K && type != DS41_TENSOR_Q6_K)
+      type != DS41_TENSOR_Q5_K && type != DS41_TENSOR_Q6_K &&
+      type != DS41_TENSOR_MXFP8 && type != DS41_TENSOR_BF16)
     return false;
   const uint64_t bytes =
       (uint64_t)rows * (k / 256) * DS41_V41_Q2S64_BLOCK_BYTES;

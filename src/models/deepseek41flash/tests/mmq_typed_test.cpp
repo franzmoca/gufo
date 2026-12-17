@@ -48,6 +48,9 @@ constexpr TypeCase kMxfp4 = {"MXFP4", 39, 136, 256};
 // take them.
 constexpr TypeCase kMxfp8 = {"MXFP8", 43, 33, 32};
 
+// BF16 output heads: GEMV cases only.
+constexpr TypeCase kBf16 = {"BF16", 30, 64, 32};
+
 // MXFP4 from the OCP Microscaling specification v1.0, independent of the
 // kernels' tables: a block is an E8M0 exponent byte (scale 2^(e - 127)) and
 // 16 bytes of E2M1 codes, element j in the low nibble of byte j and element
@@ -138,6 +141,11 @@ std::vector<uint8_t> RandomBlocks(const TypeCase& t, std::size_t blocks,
       for (int j = 1; j < 33; ++j)
         if ((block[j] & 0x7f) == 0x7f)
           block[j] ^= 1;
+    } else if (t.type == 30) {
+      // Magnitudes 2^-10 to 2^-3.
+      for (int j = 0; j < 32; ++j)
+        put(2 * j,
+            static_cast<uint16_t>((rng() & 0x807f) | (117 + rng() % 8) << 7));
     } else if (t.type == 14) {
       put(208, RandomHalf(rng));  // Q6_K keeps d after its scales
     } else if (t.type == 10) {
@@ -373,6 +381,13 @@ bool DequantizeRow(int type, const uint8_t* src, float* dst, int k) {
       return true;
     case 43:
       DequantizeMxfp8(src, dst, k);
+      return true;
+    case 30:
+      for (int i = 0; i < k; ++i) {
+        uint16_t bits;
+        std::memcpy(&bits, src + 2 * i, 2);
+        dst[i] = std::bit_cast<float>(static_cast<uint32_t>(bits) << 16);
+      }
       return true;
     case 29:
       q::DequantizeIQ1_M(src, dst, k);
@@ -885,7 +900,7 @@ bool SwigluCase(const TypeCase& t, int M, int K, std::mt19937& rng) {
   constexpr int kSlots = 6;
   constexpr float kLimit = 7.0f;
   const bool experts = t.type != 8 && t.type != 13 && t.type != 12 &&
-                       t.type != 14 && t.type != 43;
+                       t.type != 14 && t.type != 43 && t.type != 30;
   const int matrices = experts ? kExperts : 1;
   const int slots = experts ? kSlots : 1;
   const std::size_t expert_bytes =
@@ -1635,13 +1650,17 @@ int main(int argc, char** argv) {
   ok = DenseF16Case(kQ4K, 256, 37, 1280, 1, rng) && ok;
   ok = DenseF16Case(kQ4K, 512, 300, 2304, 1, rng) && ok;
   ok = DenseF16Case(kQ4K, 256, 130, 512, 4, rng) && ok;
-  for (const int rows_per_x : {0, 64}) {
-    ok = GemvCase(kMxfp8, 256, 4096, rows_per_x, rng) && ok;
-    for (const int n : {2, 3, 5, 6, 7, 8, 12, 16})
-      ok = GemvTokensCase(kMxfp8, 320, 1280, rows_per_x, n, rng) && ok;
+  for (const auto& t : {kMxfp8, kBf16}) {
+    for (const int rows_per_x : {0, 64}) {
+      ok = GemvCase(t, 256, 4096, rows_per_x, rng) && ok;
+      for (const int n : {2, 3, 5, 6, 7, 8, 12, 16})
+        ok = GemvTokensCase(t, 320, 1280, rows_per_x, n, rng) && ok;
+    }
+    ok = GemvCase(t, 300, 1280, 0, rng) && ok;
+    ok = SwigluCase(t, 2304, 5120, rng) && ok;
+    ok = Q2S64MarkovQ4Case(t, 1024, 5120, rng) && ok;
+    ok = Q2S64TokensCase(t, 300, 1280, rng) && ok;
   }
-  ok = GemvCase(kMxfp8, 300, 1280, 0, rng) && ok;
-  ok = SwigluCase(kMxfp8, 2304, 5120, rng) && ok;
   ok = DenseF16Case(kMxfp8, 256, 37, 1280, 1, rng) && ok;
   ok = DenseF16Case(kMxfp8, 512, 300, 2304, 1, rng) && ok;
   ok = DenseF16Case(kMxfp8, 1024, 37, 512, 1, rng) && ok;
