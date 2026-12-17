@@ -66,9 +66,9 @@ constexpr uint32_t kPromptDecodeRows = 6;
 /* Batches of at least this many tokens send a wide (prompt-scale) prediction
  * of the next layer's routed experts, which the store's adoption gate
  * mirrors; other prompt batches send ordinary ones. Decode and verification
- * batches (at most DS41_DECODER_MAX_JOINT rows) predict nothing: a prefetch
- * of their next layer's predicted experts used 21% of its reads and delayed
- * the demand reads behind it (DSpark 14.6 -> 18.0 tok/s without it). */
+ * batches (at most DS41_DECODER_MAX_JOINT rows) predict with predict_decode:
+ * ordinary prefetches used 21% of their reads and held back the demand reads
+ * behind them (DSpark 14.6 -> 18.0 tok/s without them). */
 constexpr uint32_t kPrefillPredictTokens = 1024;
 /* A prompt batch predicts its next layer only once a layer read at least
  * 1/kPredictMissShare of its route rows. */
@@ -870,7 +870,7 @@ struct ds41_decoder : Activations {
   /* The state's pre-mix this layer's FFN input was collapsed with (block). */
   const float* ffn_pre = nullptr;
   /* next_ffn_input's rows and mixes, for DS41_DECODER_MAX_JOINT rows. */
-  float *next_x = nullptr, *next_mix = nullptr;
+  float *next_x = nullptr, *next_mix = nullptr, *next_router = nullptr;
   /* Recorded after the router so the store reads the routes while the
    * shared expert runs; without it the store's copy waits for the stream. */
   hipEvent_t routes_ready = nullptr;
@@ -2118,14 +2118,12 @@ bool shared_moe(ds41_decoder* d, const ds41_layer_weights* l, uint32_t n,
  * stale) and records the prediction; the store's thread turns the landed
  * ids into a background read the next layer's prepare adopts, skipping the
  * experts the batch does not route. Called from the read overlap, where the
- * extra matvec hides in the read stall. Single tokens and verification or
- * joint batches predict only when this layer waited on reads: misses
- * cluster in neighbouring layers, and a prediction without a stall to hide
- * it costs more than the read it saves. Larger batches predict once any
+ * extra matvec hides in the read stall. Prompt batches predict once any
  * layer of the same evaluation has waited on reads, including the prompt's
  * decoder replay: their layers then keep missing, and a stale prediction's
- * extra reads still arrive before they are needed. A model whose experts
- * stay cached never pays for the extra router pass. */
+ * extra reads still arrive before they are needed. Decode and verification
+ * batches use predict_decode. A model whose experts stay cached never pays
+ * for the extra router pass. */
 /* Router logits of layer il (the narrowed BF16 copy when there is one). */
 bool router_logits(ds41_decoder* d, uint32_t il, uint32_t n,
                    const float* x = nullptr) {
@@ -2144,7 +2142,8 @@ bool router_logits(ds41_decoder* d, uint32_t il, uint32_t n,
  * attention, normed with that FFN's norm. With `mix` the state is collapsed
  * with the pre-mix the next layer computes from it (that layer's FFN uses its
  * attention's pre-mix), otherwise with this layer's. */
-bool next_ffn_input(ds41_decoder* d, uint32_t il, uint32_t n, bool mix) {
+bool next_ffn_input(ds41_decoder* d, uint32_t il, uint32_t n, bool mix,
+                    hipStream_t stream = nullptr) {
   const ds41_layer_weights* nl = &d->engine->weights->layer[il + 1];
   const float* pre = d->ffn_pre;
   if (mix) {
@@ -2156,12 +2155,12 @@ bool next_ffn_input(ds41_decoder* d, uint32_t il, uint32_t n, bool mix) {
                         f32(d, nl->hc_attn_scale), f32(d, nl->hc_attn_base),
                         mixes, out, post, post + rows * kHc, kHc, kDim,
                         DS41_RMS_EPS, DS41_N_HC_SINKHORN_ITER, DS41_HC_EPS, n,
-                        nullptr))
+                        stream))
       return false;
     pre = out;
   }
   return ds41_v41_hc_collapse_norm(d->h2, pre, f32(d, nl->ffn_norm), d->next_x,
-                                   kHc, kDim, DS41_RMS_EPS, n) == 0;
+                                   kHc, kDim, DS41_RMS_EPS, n, stream) == 0;
 }
 
 /* Trace mode: route the next kTraceLeads layers on this layer's FFN input
@@ -2209,6 +2208,37 @@ bool trace_predict(ds41_decoder* d, uint32_t il, uint32_t n,
     d->trace_rows[tl][lead - 1] = n;
   }
   return true;
+}
+
+/* Routes a decode batch's next layer on next_ffn_input's estimate and hands
+ * the routes to the store, while this layer's missed experts are read and the
+ * GPU has little else to run: on every layer the pass costs 4.5% of decode,
+ * more than its reads save. It runs on mix_stream behind the FFN's mix; the
+ * next expand, the first to overwrite the state it reads, waits for a later
+ * mix on that stream (join_mix). */
+void predict_decode(ds41_decoder* d, uint32_t il, uint32_t n) {
+  const ds41_weights* w = d->engine->weights;
+  const uint32_t target = il + 1;
+  if (!d->engine->expert_store || !d->next_x || d->tracing || !d->pred_ok ||
+      !d->mix_stream || !w->router_bf16 || d->engine->tp ||
+      target >= d->pass_end || n > DS41_DECODER_MAX_JOINT || n > d->decode_rows)
+    return;
+  const uint32_t used = DS41_N_EXPERT_USED;
+  int32_t* ids = d->pred_pinned + (size_t)target * d->capacity * used;
+  if (next_ffn_input(d, il, n, true, d->mix_stream) &&
+      ds41_v41_router_bf16_route(
+          w->router_bf16 + (uint64_t)target * n_expert(d) * DS41_N_EMBD,
+          d->next_x, d->next_router, f32(d, w->layer[target].ffn_exp_probs_b),
+          d->pred_ids, d->pred_w, n_expert(d), DS41_N_EMBD, used,
+          DS41_EXPERT_WEIGHT_SCALE, n, d->mix_stream, nullptr, 0) == 0 &&
+      hipMemcpyAsync(ids, d->pred_ids, (size_t)n * used * sizeof(int32_t),
+                     hipMemcpyDeviceToHost, d->mix_stream) == hipSuccess &&
+      hipEventRecord(d->pred_events[target], d->mix_stream) == hipSuccess)
+    (void)ds41_expert_store_predict(d->engine->expert_store, target,
+                                    d->pred_events[target], ids, n * used,
+                                    false, true);
+  else
+    d->pred_ok = false;
 }
 
 /* Routes layer `target` on xn and records the prediction with the store. */
@@ -2428,6 +2458,8 @@ bool moe(ds41_decoder* d, uint32_t il, uint32_t n,
     StreamWork& w = *static_cast<StreamWork*>(context);
     if (!w.shared_done && !shared_moe(w.d, w.layer, w.n, w.x16))
       return false;
+    if (info && info->miss_rows)
+      predict_decode(w.d, w.il, w.n);
     /* A layer that read only a few of its rows (a cache holding nearly
      * every expert) predicts nothing worth a router pass: the prediction's
      * reads of experts the next layer does not route cost more than the
@@ -3004,8 +3036,9 @@ bool block(ds41_decoder* d, uint32_t il, int prev, int next, uint32_t n,
   /* A side-stream mix recorded mix_start right after the FFN input. */
   const bool side_mix = d->mix_stream && n <= kMixStreamTokens;
   if (!hc_mix(d, l->hc_ffn_fn, l->hc_ffn_scale, l->hc_ffn_base, d->h2,
-              d->pre[prev], d->ffn_post, d->ffn_comb, n) ||
-      !moe(d, il, n, side_mix ? d->mix_start : nullptr) || !join_mix(d, n))
+              d->pre[prev], d->ffn_post, d->ffn_comb, n))
+    return false;
+  if (!moe(d, il, n, side_mix ? d->mix_start : nullptr) || !join_mix(d, n))
     return false;
   if (then && mixed) {
     if (ds41_v41_hc_expand_sum_collapse_norm(
@@ -3418,16 +3451,21 @@ ds41_decoder* ds41_decoder_create(ds41_engine* engine, uint32_t context) {
     if (hipEventCreateWithFlags(&d->routes_ready, hipEventDisableTiming) !=
         hipSuccess)
       d->routes_ready = nullptr;
-    if (ok && ds41_expert_store_tracing(engine->expert_store)) {
-      const uint64_t span = (uint64_t)kTraceSlots * kTraceRows * kTraceK;
+    if (ok) {
       const uint64_t joint = DS41_DECODER_MAX_JOINT;
-      d->next_x = alloc<float>(d->allocations, joint * kDim);
       d->next_mix =
           alloc<float>(d->allocations, joint * (kMixes + 2 * kHc + kHc * kHc));
+      d->next_router = alloc<float>(d->allocations, joint * DS41_MAX_EXPERT);
+      // Last: its presence enables the decode predictions.
+      if (d->next_mix && d->next_router)
+        d->next_x = alloc<float>(d->allocations, joint * kDim);
+    }
+    if (ok && ds41_expert_store_tracing(engine->expert_store)) {
+      const uint64_t span = (uint64_t)kTraceSlots * kTraceRows * kTraceK;
       d->trace_ids = alloc<int32_t>(d->allocations, span);
       d->trace_w = alloc<float>(d->allocations, span);
       d->tracing =
-          d->trace_ids && d->trace_w && d->next_x && d->next_mix &&
+          d->trace_ids && d->trace_w && d->next_x &&
           hipHostMalloc(&d->trace_pinned, (size_t)DS41_N_LAYER * span *
                                               sizeof(int32_t)) == hipSuccess;
     }
