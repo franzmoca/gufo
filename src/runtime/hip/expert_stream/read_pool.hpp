@@ -1,8 +1,7 @@
-#pragma once
-
-/* The expert store's read pool (store.cpp): workers that read expert bytes
- * from the model files into pinned buffers and upload them, for demand
- * phases and background prefetch jobs. */
+/* The expert store's reader threads: demand read phases, and the prefetch
+ * jobs that run between and beside them. Internal to store.cpp. */
+#ifndef GUFO_RUNTIME_HIP_EXPERT_STREAM_READ_POOL_HPP_
+#define GUFO_RUNTIME_HIP_EXPERT_STREAM_READ_POOL_HPP_
 
 #include <hip/hip_runtime_api.h>
 
@@ -11,22 +10,47 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
-#include "src/platform/os/mapped_file.hpp"
+#include "src/platform/os/fs.hpp"
 #include "src/runtime/hip/expert_stream/file_reads.hpp"
 #include "src/runtime/hip/expert_stream/store.hpp"
 #include "src/runtime/mem/remap_barrier.hpp"
 
 namespace gufo::expert_stream {
+
+/* Read tasks are at most 1 MiB, cut at kDirectAlign file offsets: a missed
+ * expert's piece spreads over the workers instead of one worker's
+ * single-stream read (3 MB through dm-crypt: 4.2 ms as one read, 2.0 ms as
+ * three). Each worker also waits on its upload, so 32 workers keep the
+ * drive's queue full: a 4.5K-token prefill ran 4% faster than with 16, 48
+ * were slower, and 2 MiB tasks slowed decode's misses. */
+constexpr uint64_t kReadBytes = 1ull << 20;
+/* A demand phase of at most kBurstBytes (seven 18 MiB experts) reads in
+ * kBurstReadBytes tasks instead. As a burst's last commands finish the
+ * drive has less and less queued, and with 1 MiB tasks that tail was a
+ * quarter of one expert's read: 7.05 ms against 6.55 ms (the drive alone
+ * needs 5.0-5.3 ms for 18 MiB at 3.4 GiB/s). 512 KiB is what one drive
+ * command carries here, so a phase issues no more commands than with 1 MiB
+ * tasks, which the kernel splits in two. Smaller tasks are faster still
+ * (128 KiB: 5.8 ms) but multiply the commands, and the drive throttles
+ * sooner the more commands it serves: 128 KiB tasks throttled a second
+ * consecutive run's replies to a third of their read speed. The gain fades
+ * with size (two experts 12.3 -> 11.7 ms, four none), so larger phases, the
+ * seed and prefetch keep 1 MiB and its fewer uploads. */
+constexpr uint64_t kBurstReadBytes = 512ull << 10;
+constexpr uint64_t kBurstBytes = 128ull << 20;
+constexpr uint32_t kReadWorkers = 32;
 
 constexpr uint32_t kNoLayer = std::numeric_limits<uint32_t>::max();
 
@@ -50,8 +74,6 @@ constexpr uint64_t window_next(uint64_t window, uint32_t layer) {
 }
 /* Matches no job: jobs target layers below kNoLayer. */
 constexpr uint64_t kNoWindow = ~0ull;
-
-inline constexpr uint32_t kReadWorkers = 32;
 
 struct ReadTask {
   platform::PlatformFile file;
@@ -555,3 +577,5 @@ private:
 };
 
 }  // namespace gufo::expert_stream
+
+#endif  // GUFO_RUNTIME_HIP_EXPERT_STREAM_READ_POOL_HPP_

@@ -231,28 +231,6 @@ MapResult MapClassPages(int device, ClassRange& range, uint64_t bytes,
  * format version; records follow. */
 constexpr char kTraceMagic[8] = {'G', 'U', 'F', 'O', 'X', 'T', 'R', 'C'};
 constexpr uint32_t kTraceVersion = 2;
-/* Read tasks are at most 1 MiB, cut at kDirectAlign file offsets: a missed
- * expert's piece spreads over the workers instead of one worker's
- * single-stream read (3 MB through dm-crypt: 4.2 ms as one read, 2.0 ms as
- * three). Each worker also waits on its upload, so 32 workers keep the
- * drive's queue full: a 4.5K-token prefill ran 4% faster than with 16, 48
- * were slower, and 2 MiB tasks slowed decode's misses. */
-constexpr uint64_t kReadBytes = 1ull << 20;
-/* A demand phase of at most kBurstBytes (seven 18 MiB experts) reads in
- * kBurstReadBytes tasks instead. As a burst's last commands finish the
- * drive has less and less queued, and with 1 MiB tasks that tail was a
- * quarter of one expert's read: 7.05 ms against 6.55 ms (the drive alone
- * needs 5.0-5.3 ms for 18 MiB at 3.4 GiB/s). 512 KiB is what one drive
- * command carries here, so a phase issues no more commands than with 1 MiB
- * tasks, which the kernel splits in two. Smaller tasks are faster still
- * (128 KiB: 5.8 ms) but multiply the commands, and the drive throttles
- * sooner the more commands it serves: 128 KiB tasks throttled a second
- * consecutive run's replies to a third of their read speed. The gain fades
- * with size (two experts 12.3 -> 11.7 ms, four none), so larger phases, the
- * seed and prefetch keep 1 MiB and its fewer uploads. */
-constexpr uint64_t kBurstReadBytes = 512ull << 10;
-constexpr uint64_t kBurstBytes = 128ull << 20;
-
 constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
 /* Eviction candidates kept per size class: the kVictims lowest keep values
  * of the slots an expert of that class could take, rebuilt by one
@@ -261,7 +239,6 @@ constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
  * no invalidation and the order among untouched slots is the scan's. */
 constexpr size_t kVictims = 128;
 constexpr uint64_t kVictimsTicks = 512;
-
 struct Entry {
   /* Atomic: the prefetch submission thread reads the target layer's slots
    * while the evaluation thread promotes or evicts entries. */
