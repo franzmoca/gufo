@@ -35,6 +35,10 @@ finds the Engram shard as the one holding a single tensor.
 | Routed experts, 15,360 of 7.3-11.5 MiB | 146.1 GiB | SSD, cached in free memory |
 | Engram table (`Q5_K` 126 GiB, `MXFP8` 189 GiB) | | SSD, rows read per token |
 
+Dense weights may be `Q8_0`, `Q6_K`, `Q5_K`, `MXFP8`, `BF16` or `F16`, so a
+lossless layout (`MXFP4` experts, `MXFP8` projections, `BF16` embedding and
+head) has kernels for every tensor; no such file has been run yet.
+
 A decode token reads six experts in each of 40 layers, so streamed decode
 depends on the route-hit rate: about 90% of resident speed needs about 99% of
 routes to hit. The cache fills the memory the sessions and the prompt cache

@@ -94,6 +94,8 @@ Replies are identical throughout.
 | Sampled DSpark cut | A sampled block verifies the drafts whose acceptance predictions multiply to at least 0.35, instead of those with a q top probability of 0.6 or more; a drafter without the acceptance head keeps the old cut. Seeded requests give other text than before, from the same distribution | Streamed 1214 `UD-IQ2_XXS`. Replayed on 916 and 900 fully verified blocks: +6.2% at temperature 0.7 and +1.5% at 1.0, and 0.25-0.40 within 0.5 points of each other. Served, 12 prompts of 400 tokens: 31.44 → 32.71 and 32.50 → 32.97 tok/s (standard error over prompts 1.6 and 1.1 points); repeated seeds give identical text |
 | On-demand vision | Over streamed experts the vision encoder's 0.9 GiB loads when a prompt's first uncached image is encoded and is freed after its last one; the expert cache keeps the memory in between. One device allocation holds the weights: managed pages took 0.3 s longer to map. Resident models still load it at start | Streamed 1214 `UD-IQ2_XXS` with `--mmproj`, DSpark, greedy, five 300-token replies: cache 101.9 → 102.9 GiB, 29.82 → 30.17 tok/s, identical text. One- and two-image prompts 2.75 → 3.03 s and 2.72 → 3.20 s, identical replies |
 | Dense `Q6_K` (optional file) | `requantize_dense.py` rewrites the 27 layers whose dense weights `UD-IQ2_XXS` keeps at `Q8_0` (4.33 → 3.34 GiB); the experts are unchanged. Lossy, so not the default | Streamed 1214 `UD-IQ2_XXS`, DSpark, greedy, eight 300-token replies: 30.39 → 32.00 tok/s; a plain step 53.3 → 48.8 ms. Perplexity 5.584 → 5.591 on the 18.5K text (ΔNLL +0.0011 ± 0.0016) and 6.045 → 5.981 on the 3K one (−0.0107 ± 0.0068). Mean KL 0.022 on the 3K text, where the engine's batched and single-token paths differ by 0.018 on the same weights. `Q5_K` shared experts on top: 31.88 tok/s, perplexity 5.602 |
+| Lossless layout | `MXFP8` dense weights load, with decode, verification and FP16 prompt kernels, and a `BF16` or `F16` embedding table | A copy of 1214 `UD-IQ2_XXS` with every dense weight as `MXFP8` and a `BF16` embedding and head (no lossless file was run): perplexity 6.045 → 6.046 on the 3K and 5.584 → 5.595 on the 18.5K text (ΔNLL +0.0019 ± 0.0017). Kernels against `Q8_0`: decode and verification 1-13% less time, prompt batches level except attn_output_b (+9%) |
+| `BF16` head | Decode and verification read a `BF16` matrix past the 32 MiB cache once per batch, and the drafter's 2-bit head and its exact rerank take `BF16` and `MXFP8` | The same copy, DSpark, greedy, three 300-token replies: draft 31.9 → 5.0 ms and verification 110.8 → 92.7 ms a round, 22.3 → 33.0 tok/s (the `Q6_K` head and `Q8_0`/`Q6_K` dense weights of the original: 35.4) |
 
 The `UD-Q4_K_XL` host's drive (one DRAM-less AirDisk 2TB, 40 MiB host memory
 buffer, PCIe 4.0 x4, dm-crypt) throttles itself. Random direct reads run at
@@ -351,6 +353,25 @@ Rejected or not taken:
   held out, usage counts of the other five (about 600 rounds) changed the
   first 40 rounds' misses by -3% to +11% against the built-in ranking. A
   longer history is untested.
+- A certified screen of a `BF16` head (score a small copy, then only the rows
+  its error bound cannot exclude), replayed on 256 positions: a `Q4_K` copy
+  leaves a median of 23,000-26,000 of the 129,280 rows, a `Q5_K` one about 400
+  (4,096 or fewer in 93% of positions), a `Q6_K` one a single row. The test head
+  came from `Q6_K`, so a real `BF16` head leaves more. The `Q6_K` copy can save
+  at most 3 ms of a 98 ms round (5.7 against 2.4 ms, before the rescoring),
+  greedy replies only, and costs 0.5 GiB of expert cache. A `Q6_K` head gains
+  nothing.
+- Running the next layer's attention and router during a read stall to predict
+  its experts better, bounded by replaying the two traces with a perfect
+  prediction in the stalled layers. Default cache: +4.3% against +1.6% for the
+  router guess, +3.8% once the early run costs 1 ms. 56 GiB: +19.6% against
+  +5.9%, and +16.3%. The replay overstates (it gave the router guess +1.6%
+  where the served gain was 0). It needs the attention state saved and restored
+  in every stalled layer. Not built; a small cache is where it could pay.
+- `io_uring` for expert reads, against the 32 `pread` workers, 1,500 alternated
+  samples of raw 512 KiB direct reads without the GPU upload: one 10 MiB expert
+  1.759 → 1.620 ms, two 3.307 → 3.118 ms. On the read wait that is at most 1%
+  of decode time with the default cache and 2.5% with 56 GiB. Not built.
 - Routed LoRA updates summed per token in decode: 5.8 → 16.6 us per launch, as
   one longer block replaces six concurrent ones. Prefill keeps the sum.
 - Routed experts' gate/up and down projection chained in one launch like the
