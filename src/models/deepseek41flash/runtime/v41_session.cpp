@@ -77,10 +77,12 @@ struct ds41_session {
    * emitted tokens over the cycle's time, with the head's predictions as the
    * acceptance estimates. Each emitted token takes one draw at its position
    * whatever the prefix, so the timing-based cut leaves outputs unchanged.
-   * Sampled cycles verify the prefix whose q top probability is
-   * >= kConfidentDraft: diffuse rows are accepted 19-51% of the time, against
-   * 85% for the rest; the learned cut measured no gain there. That cut
-   * depends only on q, never on timing, so seeded replay is unaffected. */
+   * Sampled cycles verify the prefix whose predictions multiply to at least
+   * kReachedDraft, the chance that all of it is accepted; without the head,
+   * the prefix whose q top probability is >= kConfidentDraft. Neither depends
+   * on timing, so seeded replay is unaffected, and a draft's prediction sees
+   * only the tokens before it, so the cut does not bias what is sampled. */
+  static constexpr float kReachedDraft = 0.35f;
   static constexpr float kConfidentDraft = 0.6f;
   /* Plain steps before a one-draft cycle re-measures acceptance: from the
    * first, doubling while the policy keeps returning to plain steps. Learned
@@ -734,6 +736,8 @@ struct Cycle {
    * whether a learned cycle drafted and the saving its width predicts, and
    * the drafter's outputs. */
   bool draft = false, learned = false, drafted = false;
+  /* The drafter's acceptance predictions are wanted (confidence). */
+  bool predicted = false;
   float gain = 0.0f;
   float top[DS41_DSPARK_BLOCK] = {}, confidence[DS41_DSPARK_BLOCK] = {};
   std::chrono::steady_clock::time_point t0, t1;
@@ -849,7 +853,8 @@ int prepare(Cycle& c, char* error, size_t capacity) {
     const uint32_t limit =
         std::min({(uint32_t)DS41_DSPARK_BLOCK, item.max_draft_tokens, room,
                   c.stochastic ? UINT32_MAX : c.cap});
-    c.learned = !c.stochastic && ds41_dspark_has_confidence(s->engine->dspark);
+    c.predicted = ds41_dspark_has_confidence(s->engine->dspark);
+    c.learned = !c.stochastic && c.predicted;
     c.tail = c.stochastic ? limit
              : c.learned  ? (learned_drafts(s) ? limit : 0)
                           : draft_width(s, limit);
@@ -873,7 +878,7 @@ ds41_dspark_draft_request draft_request(Cycle& c) {
   r.count = c.tail;
   r.sampler = c.stochastic ? c.item->sampler : nullptr;
   r.top = c.top;
-  r.confidence = c.learned ? c.confidence : nullptr;
+  r.confidence = c.predicted ? c.confidence : nullptr;
   return r;
 }
 
@@ -918,11 +923,14 @@ void finish_draft(Cycle& c, bool drafted) {
   } else if (c.learned) {
     c.tail = 0;
   } else if (c.stochastic) {
-    uint32_t confident = 0;
-    while (confident < c.tail &&
-           c.top[confident] >= ds41_session::kConfidentDraft)
-      ++confident;
-    c.tail = confident;
+    uint32_t width = 0;
+    float reached = 1.0f;
+    while (width < c.tail &&
+           (c.predicted ? (reached *= c.confidence[width]) >=
+                              ds41_session::kReachedDraft
+                        : c.top[width] >= ds41_session::kConfidentDraft))
+      ++width;
+    c.tail = width;
   }
   c.m = c.tail + 1;
 }
