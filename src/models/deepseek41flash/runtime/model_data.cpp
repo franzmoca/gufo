@@ -1057,8 +1057,8 @@ static bool tensor_is_routed_down_type(uint32_t type) {
 /* Weight types the dense projections may use; the graph dispatches on them. */
 static bool tensor_is_dense_type(uint32_t type) {
   return type == DS41_TENSOR_Q8_0 || type == DS41_TENSOR_Q5_K ||
-         type == DS41_TENSOR_Q6_K || type == DS41_TENSOR_BF16 ||
-         type == DS41_TENSOR_F16;
+         type == DS41_TENSOR_Q6_K || type == DS41_TENSOR_MXFP8 ||
+         type == DS41_TENSOR_BF16 || type == DS41_TENSOR_F16;
 }
 
 uint64_t ds41_routed_expert_row_bytes(const ds41_tensor* t) {

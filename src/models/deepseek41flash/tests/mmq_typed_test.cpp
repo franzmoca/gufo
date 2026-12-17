@@ -43,6 +43,10 @@ constexpr TypeCase kExpertOnlyTypes[] = {
 // kernels take them.
 constexpr TypeCase kMxfp4 = {"MXFP4", 39, 136, 256};
 
+// MXFP8 dense weights: GEMV and FP16 cases only. The vendored kernels do not
+// take them.
+constexpr TypeCase kMxfp8 = {"MXFP8", 43, 33, 32};
+
 // MXFP4 from the OCP Microscaling specification v1.0, independent of the
 // kernels' tables: a block is an E8M0 exponent byte (scale 2^(e - 127)) and
 // 16 bytes of E2M1 codes, element j in the low nibble of byte j and element
@@ -65,6 +69,24 @@ void DequantizeMxfp4(const uint8_t* src, float* dst, int k) {
       dst[32 * b + j + 16] = scale * E2M1(block[1 + j] >> 4);
     }
   }
+}
+
+// MXFP8 from the same specification: an E8M0 exponent byte and 32 E4M3 codes
+// (sign, four exponent bits with bias 7, three mantissa bits; exponent 0 is
+// subnormal), element j in byte j. Codes 0x7F and 0xFF are NaN.
+float E4M3(uint8_t code) {
+  const int exponent = (code >> 3) & 15, mantissa = code & 7;
+  const float magnitude =
+      exponent == 0 ? std::ldexp(static_cast<float>(mantissa), -9)
+                    : std::ldexp(1.0f + mantissa / 8.0f, exponent - 7);
+  return (code & 0x80) ? -magnitude : magnitude;
+}
+
+void DequantizeMxfp8(const uint8_t* src, float* dst, int k) {
+  for (int b = 0; b < k / 32; ++b)
+    for (int j = 0; j < 32; ++j)
+      dst[32 * b + j] =
+          std::ldexp(E4M3(src[33 * b + 1 + j]), src[33 * b] - 127);
 }
 
 uint16_t RandomHalf(std::mt19937& rng) {
@@ -98,6 +120,12 @@ std::vector<uint8_t> RandomBlocks(const TypeCase& t, std::size_t blocks,
       // MXFP4 scales 2^-7 to 2^0, the routed experts' range.
       for (int i = 0; i < 8; ++i)
         block[17 * i] = static_cast<uint8_t>(120 + rng() % 8);
+    } else if (t.type == 43) {
+      // Scales 2^-17 to 2^-10: weights up to 2^-9 to 2^-2. No NaN codes.
+      block[0] = static_cast<uint8_t>(110 + rng() % 8);
+      for (int j = 1; j < 33; ++j)
+        if ((block[j] & 0x7f) == 0x7f)
+          block[j] ^= 1;
     } else if (t.type == 14) {
       put(208, RandomHalf(rng));  // Q6_K keeps d after its scales
     } else if (t.type == 10) {
@@ -331,6 +359,9 @@ bool DequantizeRow(int type, const uint8_t* src, float* dst, int k) {
     case 39:
       DequantizeMxfp4(src, dst, k);
       return true;
+    case 43:
+      DequantizeMxfp8(src, dst, k);
+      return true;
     case 29:
       q::DequantizeIQ1_M(src, dst, k);
       return true;
@@ -456,14 +487,8 @@ bool GemvCase(const TypeCase& t, int M, int K, int rows_per_x,
   const std::size_t row_bytes =
       static_cast<std::size_t>(K) / t.block_values * t.block_bytes;
   for (int r = 0; r < M; ++r) {
-    if (t.type == 13)
-      gufo::quant::DequantizeQ5_K(w.data() + r * row_bytes, row.data(), K);
-    else if (t.type == 12)
-      gufo::quant::DequantizeQ4_K(w.data() + r * row_bytes, row.data(), K);
-    else if (t.type == 14)
-      gufo::quant::DequantizeQ6_K(w.data() + r * row_bytes, row.data(), K);
-    else
-      gufo::quant::DequantizeQ8_0(w.data() + r * row_bytes, row.data(), K);
+    if (!DequantizeRow(t.type, w.data() + r * row_bytes, row.data(), K))
+      return false;
     const float* xr =
         x.data() +
         static_cast<std::size_t>(rows_per_x ? r / rows_per_x : 0) * K;
@@ -847,8 +872,8 @@ bool SwigluCase(const TypeCase& t, int M, int K, std::mt19937& rng) {
   constexpr int kExperts = 8;
   constexpr int kSlots = 6;
   constexpr float kLimit = 7.0f;
-  const bool experts =
-      t.type != 8 && t.type != 13 && t.type != 12 && t.type != 14;
+  const bool experts = t.type != 8 && t.type != 13 && t.type != 12 &&
+                       t.type != 14 && t.type != 43;
   const int matrices = experts ? kExperts : 1;
   const int slots = experts ? kSlots : 1;
   const std::size_t expert_bytes =
@@ -1598,6 +1623,17 @@ int main(int argc, char** argv) {
   ok = DenseF16Case(kQ4K, 256, 37, 1280, 1, rng) && ok;
   ok = DenseF16Case(kQ4K, 512, 300, 2304, 1, rng) && ok;
   ok = DenseF16Case(kQ4K, 256, 130, 512, 4, rng) && ok;
+  for (const int rows_per_x : {0, 64}) {
+    ok = GemvCase(kMxfp8, 256, 4096, rows_per_x, rng) && ok;
+    for (const int n : {2, 3, 5, 6, 7, 8, 12, 16})
+      ok = GemvTokensCase(kMxfp8, 320, 1280, rows_per_x, n, rng) && ok;
+  }
+  ok = GemvCase(kMxfp8, 300, 1280, 0, rng) && ok;
+  ok = SwigluCase(kMxfp8, 2304, 5120, rng) && ok;
+  ok = DenseF16Case(kMxfp8, 256, 37, 1280, 1, rng) && ok;
+  ok = DenseF16Case(kMxfp8, 512, 300, 2304, 1, rng) && ok;
+  ok = DenseF16Case(kMxfp8, 1024, 37, 512, 1, rng) && ok;
+  ok = DenseF16Case(kMxfp8, 256, 130, 512, 4, rng) && ok;
   for (const auto& t : kExpertOnlyTypes) {
     ok = MoeVecCase(t, 256, 1024, 1, 6, rng) && ok;
     ok = MoeVecCase(t, 128, 2304, 6, 1, rng) && ok;

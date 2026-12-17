@@ -1,5 +1,5 @@
-/* Single-token decode projections for the V4.1 Flash dense Q5_K, Q6_K and
- * Q8_0 weights (and the DSpark drafter's Q4_K): weights stay in their GGUF
+/* Single-token decode projections for the V4.1 Flash dense Q5_K, Q6_K, Q8_0
+ * and MXFP8 weights (and the DSpark drafter's Q4_K): weights stay in their GGUF
  * blocks, activations stay FP32. A
  * lane's unit of work is one 16-byte vector of quantized values; lanes
  * holding the same task of different rows read the same activations, which
@@ -239,6 +239,37 @@ struct Format<8> {  // Q8_0, eight 34-byte blocks per 256 values
     Accumulate4<32>(acc, w, p0, p1, p2, p3);
   }
 };
+template<>
+struct Format<43> {  // MXFP8, eight 33-byte blocks per 256 values
+  static constexpr int kBlockBytes = 264;
+  static constexpr int kTasks = 8;
+  using SplitRaw = RawMxfp8;
+  static __device__ __forceinline__ SplitRaw LoadSplit(const uint8_t* b,
+                                                       int t) {
+    return LoadMxfp8(b, t);
+  }
+  static __device__ __forceinline__ void DecodeSplit(const SplitRaw& raw, int t,
+                                                     float (&w)[32]) {
+    DecodeMxfp8(raw, t, w);
+  }
+  static __device__ __forceinline__ void Decode(const uint8_t* b, int t,
+                                                float (&w)[32]) {
+    DecodeMxfp8(LoadMxfp8(b, t), t, w);
+  }
+  static __device__ __forceinline__ float Dot(float acc, const float (&w)[32],
+                                              int t, const float* x) {
+    return Format<8>::Dot(acc, w, t, x);
+  }
+  static __device__ __forceinline__ void Dot4(float* acc, const float (&w)[32],
+                                              int t, const float* x0,
+                                              uint64_t x_stride) {
+    Format<8>::Dot4(acc, w, t, x0, x_stride);
+  }
+};
+
+/* Formats whose task is one whole 32-value block of nine words. */
+template<int kType>
+inline constexpr bool kByteBlocks = kType == 8 || kType == 43;
 
 /* Row r of token c reads x + c * x_stride + (r / rows_per_x) * k, for the
  * first n <= kCols tokens. Rows from m1 on come from w2 and go to y2 (row
@@ -308,9 +339,10 @@ __device__ __forceinline__ void gemv_rows(
                   F::Dot(acc_up[c], wv, t, xr + c * x_stride + blk * 256);
         }
       }
-    } else if constexpr (kCols > 1 && kType == 8) {
-      /* Multi-row Q8_0 (plain n=2, fused SwiGLU n=2..4): software-pipeline
-       * the next block's weight loads ahead of decoding and FMAs. */
+    } else if constexpr (kCols > 1 && kByteBlocks<kType>) {
+      /* Multi-row Q8_0 and MXFP8 (plain n=2, fused SwiGLU n=2..4):
+       * software-pipeline the next block's weight loads ahead of decoding and
+       * FMAs. */
       const uint8_t* base_up = kSwiGLU ? w_up + offset : nullptr;
       using RawT = typename F::SplitRaw;
       RawT next{}, next_up{};
@@ -342,9 +374,9 @@ __device__ __forceinline__ void gemv_rows(
                   F::Dot(acc_up[c], wv, t, xr + c * x_stride + blk * 256);
         }
       }
-    } else if constexpr (kCols == 1 && kType == 8) {
-      /* Single-row Q8_0: keep U blocks of weight loads in flight per lane
-       * before decoding and accumulating in exact block order. */
+    } else if constexpr (kCols == 1 && kByteBlocks<kType>) {
+      /* Single-row Q8_0 and MXFP8: keep U blocks of weight loads in flight per
+       * lane before decoding and accumulating in exact block order. */
       constexpr int U = kSwiGLU ? 2 : 4;
       const uint8_t* base_up = kSwiGLU ? w_up + offset : nullptr;
       using RawT = typename F::SplitRaw;
@@ -736,11 +768,12 @@ void launch(const void* w, const void* w_up, float limit, const float* x,
   constexpr uint32_t kRows = (kWave / Format<kType>::kTasks) * (kWaves / S);
   const uint32_t blocks = (m + kRows - 1) / kRows;
   const auto* w2 = static_cast<const uint8_t*>(second.w);
-  if constexpr ((kType == 13 || kType == 12 || kType == 8 || kType == 14) &&
+  if constexpr ((kType == 13 || kType == 12 || kByteBlocks<kType> ||
+                 kType == 14) &&
                 kCols > 1) {
-    /* Plain Q5_K and Q4_K rows from 2 tokens, plain and paired Q6_K/Q8_0 rows
-     * from 4, the fused SwiGLU from 6; below those the lane layout is as fast
-     * or faster. */
+    /* Plain Q5_K and Q4_K rows from 2 tokens, plain and paired Q6_K, Q8_0
+     * and MXFP8 rows from 4, the fused SwiGLU from 6; below those the lane
+     * layout is as fast or faster. */
     const bool split =
         w_up ? kCols >= 6 : kCols >= (kType == 13 || kType == 12 ? 2 : 4);
     if (split && second.m1 % kWave == 0 &&
@@ -864,6 +897,9 @@ int run(int type, const void* w, const void* w_up, float limit, const float* x,
     case 14:
       return dispatch<14>(w, w_up, limit, x, y, m, k, rows_per_x, slices,
                           second, tokens);
+    case 43:
+      return dispatch<43>(w, w_up, limit, x, y, m, k, rows_per_x, slices,
+                          second, tokens);
     default:
       return 1;
   }
@@ -881,6 +917,8 @@ uint64_t matrix_bytes(int type, uint32_t m, uint32_t k) {
       return blocks * Format<12>::kBlockBytes;
     case 14:
       return blocks * Format<14>::kBlockBytes;
+    case 43:
+      return blocks * Format<43>::kBlockBytes;
     default:
       return 0;
   }
