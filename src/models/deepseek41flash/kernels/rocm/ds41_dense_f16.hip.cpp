@@ -8,11 +8,12 @@
                              apply_to = function)
 #endif
 
-/* Batched dense Q5_K, Q6_K and Q8_0 projections on the FP16 matrix cores. The
- * activations are rounded to FP16 as they are staged (11-bit mantissa, against
- * the 8-bit block quantization of MMQ's Q8_1 inputs), or arrive as FP16 from a
- * producer that rounded them the same way and each weight decodes to FP16
- * as (d sc) q - dmin m (Q6_K: (d sc) (q - 32), Q8_0: d q), so the K loop has no
+/* Batched dense Q5_K, Q6_K, Q8_0 and MXFP8 projections on the FP16 matrix
+ * cores. The activations are rounded to FP16 as they are staged (11-bit
+ * mantissa, against the 8-bit block quantization of MMQ's Q8_1 inputs), or
+ * arrive as FP16 from a producer that rounded them the same way and each weight
+ * decodes to FP16 as (d sc) q - dmin m (Q6_K: (d sc) (q - 32), Q8_0: d q;
+ * MXFP8: 2^(e - 127) code), so the K loop has no
  * per-block scale arithmetic beside the matrix-core products; the products
  * accumulate in FP32.
  *
@@ -394,6 +395,68 @@ struct Q8 {
   }
 };
 
+/* Eight MXFP8 blocks (exponent e, codes[32]) as one 256-value block, laid out
+ * as Q8 does with the scales. Blocks are 33 bytes, so these loads are
+ * unaligned. */
+struct Mxfp8 {
+  static constexpr int kBlockBytes = 8 * 33;
+  static constexpr bool kWide = true;
+  static constexpr bool kHalfBlock = false;
+  struct Lane {
+    uint2 qs[8][2];  // [j][part]
+    uint32_t e[2];   // a byte per block
+  };
+  static __device__ __forceinline__ Lane load(const uint8_t* b, int h,
+                                              int = 0) {
+    Lane q;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+      for (int part = 0; part < 2; ++part)
+        q.qs[j][part] =
+            *reinterpret_cast<const uint2*>(b + 33 * j + 1 + 16 * part + 8 * h);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const uint8_t* e = b + 4 * 33 * i;
+      q.e[i] = (uint32_t)e[0] | (uint32_t)e[33] << 8 | (uint32_t)e[66] << 16 |
+               (uint32_t)e[99] << 24;
+    }
+    return q;
+  }
+  /* 2^(e - 119) of sub-block j in both halves: the weight scale 2^(e - 127)
+   * times the 2^8 decode8 leaves out. */
+  static __device__ __forceinline__ uint32_t affine(const Lane& q, int j) {
+    const int e = (int)((q.e[j / 4] >> (8 * (j % 4))) & 0xffu);
+    const _Float16 s = (_Float16)__builtin_ldexpf(1.0f, e - 119);
+    return __builtin_bit_cast(uint32_t, half2_t{s, s});
+  }
+  static __device__ __forceinline__ void decode8(const Lane& q, int j, int part,
+                                                 uint32_t affine,
+                                                 uint32_t* out) {
+    /* A code's magnitude bits at the top of an FP16 mantissa and exponent read
+     * as its value times 2^-8, subnormal codes included: each code goes to the
+     * high byte of a half, moves down one bit, and the copied sign is
+     * cleared. */
+    typedef int16_t short2_t __attribute__((ext_vector_type(2)));
+    const uint2 v = q.qs[j][part];
+    const half2_t scale = __builtin_bit_cast(half2_t, affine);
+    const uint32_t p[4] = {__builtin_amdgcn_perm(v.x, 0u, 0x05000400u),
+                           __builtin_amdgcn_perm(v.x, 0u, 0x07000600u),
+                           __builtin_amdgcn_perm(v.y, 0u, 0x05000400u),
+                           __builtin_amdgcn_perm(v.y, 0u, 0x07000600u)};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t bits =
+          __builtin_bit_cast(uint32_t,
+                             (short2_t)(__builtin_bit_cast(short2_t, p[i]) >>
+                                        (short2_t){1, 1})) &
+          0xbfffbfffu;
+      out[i] = __builtin_bit_cast(uint32_t,
+                                  __builtin_bit_cast(half2_t, bits) * scale);
+    }
+  }
+};
+
 /* Lane L's word from lane L ^ 16. With fetch-inactive and bound-control set
  * the instruction does not keep its destination's old value (every lane is
  * active here anyway), so the compiler no longer copies or zeroes a
@@ -709,7 +772,7 @@ int dense_io(const DenseArgs& a, uint32_t io, const DenseChunks* order) {
 /* `order` replaces dense_chunks' choice (benchmarks). */
 int dense_run(int type, const DenseArgs& a, uint32_t io,
               const DenseChunks* order = nullptr) {
-  if ((type != 8 && type != 12 && type != 13 && type != 14) ||
+  if ((type != 8 && type != 12 && type != 13 && type != 14 && type != 43) ||
       a.m % (kRows / 2) != 0 || a.m2 % (kRows / 2) != 0 || a.k % 256 != 0 ||
       a.n == 0 || a.groups == 0 || (a.m2 && a.groups != 1) ||
       (io & ~(DS41_V41_DENSE_X_HALF | DS41_V41_DENSE_OUT_HALF |
@@ -721,6 +784,7 @@ int dense_run(int type, const DenseArgs& a, uint32_t io,
   return type == 8    ? dense_io<Q8>(a, io, order)
          : type == 12 ? dense_io<Q4K>(a, io, order)
          : type == 13 ? dense_io<Q5K>(a, io, order)
+         : type == 43 ? dense_io<Mxfp8>(a, io, order)
                       : dense_io<Q6K>(a, io, order);
 }
 

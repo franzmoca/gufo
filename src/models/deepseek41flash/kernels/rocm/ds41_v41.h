@@ -36,12 +36,12 @@ int ds41_v41_matmul_f16(const uint16_t* w, const float* x, float* out,
 int ds41_v41_matmul_f32(const float* w, const float* x, float* out,
                         uint32_t rows, uint32_t k, uint32_t n);
 
-/* Decode projections y[c, r] = W[r] . x_c for Q5_K (13) or Q8_0 (8) W
- * ([m][k] in GGUF blocks, k % 256 == 0) and FP32 activations, for n tokens
- * (1 to DS41_V41_GEMV_MAX_TOKENS) read once per weight: row r of token c
- * reads x + c * x_stride + (r / rows_per_x) * k (rows_per_x 0: every row
- * reads x + c * x_stride) and writes y + c * y_stride + r. `slices` (1, 2, 4,
- * 8; <= 0 picks the default) waves share a row group. Every token sees the
+/* Decode projections y[c, r] = W[r] . x_c for Q5_K (13), Q6_K (14), Q8_0 (8)
+ * or MXFP8 (43) W ([m][k] in GGUF blocks, k % 256 == 0) and FP32 activations,
+ * for n tokens (1 to DS41_V41_GEMV_MAX_TOKENS) read once per weight: row r of
+ * token c reads x + c * x_stride + (r / rows_per_x) * k (rows_per_x 0: every
+ * row reads x + c * x_stride) and writes y + c * y_stride + r. `slices` (1, 2,
+ * 4, 8; <= 0 picks the default) waves share a row group. Every token sees the
  * arithmetic of a single-token launch. Returns 1 for other types. */
 #define DS41_V41_GEMV_MAX_TOKENS 16
 int ds41_v41_gemv(int type, const void* w, const float* x, float* y, uint32_t m,
@@ -156,14 +156,14 @@ int ds41_v41_gemv_experts_grouped(
     float* y, uint32_t m, uint32_t k, const void* const* w_table = nullptr,
     const void* const* w_up_table = nullptr, int zero_dropped = 1);
 
-/* Batched dense projections (Q5_K, Q6_K, Q8_0) on the FP16 matrix cores: for
- * each group z < groups, out[t, z m + r] = W_z[r] . x[t, z k : z k + k] over n
- * tokens, W_z the z-th [m][k] matrix stored back to back; x rows hold groups *
- * k floats, rounded to FP16 as they are staged, and out rows groups * m floats;
- * non-finite outputs read as 0. With DS41_V41_DENSE_X_HALF in io the x rows are
- * already FP16 (the same results), with DS41_V41_DENSE_OUT_HALF out rows are
- * FP16 (rounded from the floats). With DS41_V41_DENSE_OUT_QROPE (one group,
- * m a multiple of 512) each 512-row head of a token is stored in
+/* Batched dense projections (Q5_K, Q6_K, Q8_0, MXFP8) on the FP16 matrix cores:
+ * for each group z < groups, out[t, z m + r] = W_z[r] . x[t, z k : z k + k]
+ * over n tokens, W_z the z-th [m][k] matrix stored back to back; x rows hold
+ * groups * k floats, rounded to FP16 as they are staged, and out rows groups *
+ * m floats; non-finite outputs read as 0. With DS41_V41_DENSE_X_HALF in io the
+ * x rows are already FP16 (the same results), with DS41_V41_DENSE_OUT_HALF out
+ * rows are FP16 (rounded from the floats). With DS41_V41_DENSE_OUT_QROPE (one
+ * group, m a multiple of 512) each 512-row head of a token is stored in
  * DS41_V41_QROPE_HEAD_BYTES: its first 448 rows as FP16 (rounded from the
  * floats), then its 64 rope rows as the floats, for ds41_v41_attention_qrope.
  * Returns 1 for other types, m not a multiple of 256 or k not a multiple of
