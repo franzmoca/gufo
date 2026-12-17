@@ -497,7 +497,9 @@ struct Encoder::Impl {
   std::string identity;
   std::once_flag identity_once;
   std::atomic<std::size_t> resident_bytes{0};
-  std::unordered_map<std::string, Allocation> weights;
+  std::size_t weight_bytes{0};
+  Allocation slab;  // every weight
+  std::unordered_map<std::string, void*> weights;  // into slab
   Allocation inv_freq;
   hipStream_t stream{nullptr};
   hipblasHandle_t blas{nullptr};
@@ -598,6 +600,8 @@ struct Encoder::Impl {
       throw std::invalid_argument(
           "unexpected tensors in DeepSeek V4.1 vision sidecar");
     }
+    for (const auto& tensor : reader->GetTensors())
+      weight_bytes += AlignWeight(UploadBytes(tensor));
   }
 
   ~Impl() {
@@ -611,7 +615,29 @@ struct Encoder::Impl {
       (void)hipStreamDestroy(stream);
   }
 
-  void Upload() {
+  // The patch embedding is uploaded as BF16, whatever the sidecar's type.
+  static std::size_t UploadBytes(const core::GgufTensorInfo& tensor) {
+    const bool wide = tensor.type == core::GgmlType::kF32 &&
+                      tensor.name != "v.patch_embd.weight";
+    return tensor.ElementCount() * (wide ? 4 : 2);
+  }
+
+  static std::size_t AlignWeight(std::size_t bytes) {
+    return (bytes + 255) / 256 * 256;
+  }
+
+  void Unload() {
+    if (stream != nullptr)
+      Check(hipStreamSynchronize(stream));
+    uploaded = false;
+    resident_bytes.store(0);
+    weights.clear();
+    slab = {};
+    inv_freq = {};
+  }
+
+  /// `resident` weights stay for the process; others for a request.
+  void Upload(bool resident) {
     if (uploaded)
       return;
     if (stream == nullptr)
@@ -622,18 +648,28 @@ struct Encoder::Impl {
     if (lt == nullptr)
       lt = std::make_unique<LtGemm>();
     weights.clear();
-    std::size_t bytes_uploaded = 0;
+    slab = {};
+    if (resident) {
+      slab = Allocation::Weight(weight_bytes);
+    } else {
+      /* Room was made for this request alone: managed pages, which a full
+       * heap's reserve would choose, take 0.3 s longer to map. */
+      Check(gufo::hip::AllocateDeviceOrManaged(&slab.data, weight_bytes));
+    }
+    std::size_t offset = 0;
+    const auto place = [&](const std::string& name, std::size_t bytes) {
+      void* at = slab.As<std::byte>() + offset;
+      offset += AlignWeight(bytes);
+      weights.emplace(name, at);
+      return at;
+    };
     PinnedUpload upload(stream);
     for (const auto& tensor : reader->GetTensors()) {
       // The patch embedding is converted below.
       if (tensor.name == "v.patch_embd.weight")
         continue;
-      const std::size_t bytes =
-          tensor.ElementCount() * (tensor.type == core::GgmlType::kF32 ? 4 : 2);
-      Allocation buffer = Allocation::Weight(bytes);
-      upload.Copy(buffer.data, tensor.data, bytes);
-      bytes_uploaded += bytes;
-      weights.emplace(tensor.name, std::move(buffer));
+      const std::size_t bytes = UploadBytes(tensor);
+      upload.Copy(place(std::string(tensor.name), bytes), tensor.data, bytes);
     }
     // The checkpoint's patch embedding is BF16; the sidecar widened it.
     const auto* patch = static_cast<const float*>(
@@ -641,12 +677,8 @@ struct Encoder::Impl {
     std::vector<std::uint16_t> converted(std::size_t{kHidden} * kPatchDim);
     for (std::size_t i = 0; i < converted.size(); ++i)
       converted[i] = ToBf16(patch[i]);
-    Allocation buffer =
-        Allocation::Weight(converted.size() * sizeof(std::uint16_t));
-    upload.Copy(buffer.data, converted.data(),
-                converted.size() * sizeof(std::uint16_t));
-    bytes_uploaded += converted.size() * sizeof(std::uint16_t);
-    weights.emplace("patch", std::move(buffer));
+    const std::size_t patch_bytes = converted.size() * sizeof(std::uint16_t);
+    upload.Copy(place("patch", patch_bytes), converted.data(), patch_bytes);
     // vision.get_vision_cos_sin's inverse frequencies, in FP32.
     std::array<float, kRopeFreqs> freqs{};
     for (unsigned i = 0; i < kRopeFreqs; ++i) {
@@ -656,23 +688,23 @@ struct Encoder::Impl {
     inv_freq = Allocation(sizeof(freqs));
     upload.Copy(inv_freq.data, freqs.data(), sizeof(freqs));
     Check(hipStreamSynchronize(stream));
-    resident_bytes.store(bytes_uploaded);
+    resident_bytes.store(weight_bytes);
     uploaded = true;
   }
 
   const float* FloatWeight(const std::string& name) const {
-    return weights.at(name).As<float>();
+    return static_cast<const float*>(weights.at(name));
   }
 
   /// output[rows][out] = input[rows][in] W^T, FP32 accumulation and output.
   void Gemm(const std::string& weight, const Bf16* input, float* output,
             unsigned rows, unsigned out, unsigned in) {
-    if (lt->RunBf16(weights.at(weight).data, input, output, rows, out, in,
+    if (lt->RunBf16(weights.at(weight), input, output, rows, out, in,
                     stream))
       return;
     constexpr float alpha = 1, beta = 0;
     CheckBlas(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, out, rows, in,
-                            &alpha, weights.at(weight).data, HIP_R_16BF, in,
+                            &alpha, weights.at(weight), HIP_R_16BF, in,
                             input, HIP_R_16BF, in, &beta, output, HIP_R_32F,
                             out, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
   }
@@ -699,7 +731,15 @@ std::size_t Encoder::ResidentBytes() const noexcept {
 }
 
 void Encoder::Upload() {
-  impl_->Upload();
+  impl_->Upload(true);
+}
+
+void Encoder::Unload() {
+  impl_->Unload();
+}
+
+std::size_t Encoder::WeightBytes() const noexcept {
+  return impl_->weight_bytes;
 }
 
 std::uint64_t Encoder::ScratchBytes(const ImageGrid& grid) {
@@ -731,7 +771,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     throw std::invalid_argument(
         "DeepSeek V4.1 vision encoder requires a padded image of its grid");
   }
-  impl_->Upload();
+  impl_->Upload(false);
   const auto stream = impl_->stream;
   const ScratchSizes sizes(grid);
   const unsigned count = sizes.count;
