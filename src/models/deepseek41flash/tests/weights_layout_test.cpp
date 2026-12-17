@@ -164,6 +164,19 @@ void CheckBuild(const std::string& file,
       gate == DS41_TENSOR_IQ2_XXS ? DS41_TENSOR_IQ2_S : DS41_TENSOR_IQ2_XXS);
   refuses("an MXFP4 shared expert", "blk.7.ffn_up_shexp.weight",
           DS41_TENSOR_MXFP4);
+
+  // A lossless build: MXFP8 projections, BF16 embedding and head.
+  Directory lossless(ReadTable(file));
+  for (const char* name :
+       {"attn_q_a", "attn_q_b", "attn_kv", "attn_output_a", "attn_output_b",
+        "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"})
+    lossless.Find("blk.7." + std::string(name) + ".weight")->type =
+        DS41_TENSOR_MXFP8;
+  lossless.Find("token_embd.weight")->type = DS41_TENSOR_BF16;
+  lossless.Find("output.weight")->type = DS41_TENSOR_BF16;
+  auto bound = std::make_unique<ds41_weights>();
+  const std::string refused = Bind(lossless, bound.get());
+  Expect(refused.empty(), file + " binds lossless dense types: " + refused);
 }
 
 // The fixture of each build the lock installs: the weights directory of a
