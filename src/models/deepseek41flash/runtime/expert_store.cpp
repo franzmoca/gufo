@@ -191,6 +191,9 @@ ds41_expert_store* ds41_expert_store_create(const ds41_model* model,
   if (const char* path = std::getenv("DS41_EXPERT_TRACE"); path && *path)
     policy.trace_path = path;
   policy.log_tag = "ds41";
+  /* A higher cap keeps once-popular experts past their topic: in a cache that
+   * holds 38% of the experts it read 5% more per token. */
+  policy.max_class = 3.0;
   owner->store = gufo::expert_stream::Store::Create(layout, policy);
   if (!owner->store)
     return nullptr;

@@ -55,7 +55,8 @@ sets its policy:
 - **Admission and eviction.** Uses decay with a half-life of 2,048 tokens of
   the layer's clock. Once the cache is full, a large prefill admits only its
   final 16 rows and its unusually frequent experts, so a scan doesn't displace
-  the decode working set. The victim has the largest age / 2^class.
+  the decode working set. The victim has the largest age / 2^class,
+  with classes up to 3.
 - **Ranking.** The cache starts filled from the built-in ranking of all
   15,360 experts (`runtime/expert_rank.inc`), or from
   `MODEL.gguf.expert-histogram` when it exists

@@ -73,6 +73,7 @@ Replies are identical throughout.
 | --- | --- | --- |
 | Store | The expert cache, reads and prefetch moved into Gufo as its experimental expert store; the extension keeps the DeepSeek layout and policy | E124-E130 |
 | Eviction | Use counts decaying over 2,048 tokens, victim by age / 2^class | E105 |
+| Eviction class cap | Frequency classes stop at 3 (was 7), so a once-popular expert outlives a recent one by at most 8 times its age | Streamed 1214, DSpark, greedy, 12 prompts of 256 tokens after one another, two runs each, identical replies. `UD-Q4_K_XL` (38% of the experts cached): 15.90 → 16.71 tok/s, short prompts' prefill 2.55 → 2.77 s; a cap of 2 gave 16.70 tok/s and 2.87 s. `UD-IQ2_XXS`: 32.13 → 32.08 tok/s |
 | Stages | 64-row demand stage, 96-row prefetch stage in alternating halves | E104, E119, E130 |
 | Prefetch | Next-layer prediction for prompt batches (decode and verification predicted after a read stall until it was removed, then coordinated with demand reads, see Decode prefetch) | E31, E68 |
 | Split launches | Resident experts' gate+up and down during the read stall, bit-identical | E135 |
