@@ -498,6 +498,8 @@ struct Store::Impl {
   uint64_t released = 0;         // freed by Release since Fit or Restore
   uint64_t tick = 0;
   uint64_t logged_tokens = 0;
+  std::chrono::steady_clock::time_point logged_at =
+      std::chrono::steady_clock::now();
   /* Policy::trace_path: binary routing trace (Store::Tracing). The next
    * prepare writes a snapshot of the cache when trace_started is false: the
    * first one, and the first after Fit, Release or Restore changed the
@@ -1379,6 +1381,7 @@ bool Store::AttachTails(const char* path) {
     store->owned_files.push_back(reopened);
   }
   store->tail = tail;
+  store->readers->SetTailFile(store->tail_file);
   gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, tag,
                                      "expert tails %s: %.2f GiB, %.0f%% of "
                                      "each expert read from the model file",
@@ -2426,6 +2429,28 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
                : 0.0,
         static_cast<double>(s.cache_bytes) / kGiB,
         static_cast<unsigned long long>(tokens));
+    const auto now = std::chrono::steady_clock::now();
+    const double wall = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now -
+                                                             store->logged_at)
+            .count());
+    const auto drives = store->readers->TakeDriveStats();
+    for (size_t d = 0; d < drives.size(); ++d) {
+      const auto& ds = drives[d];
+      if (!ds.reads)
+        continue;
+      const double busy = static_cast<double>(ds.busy_ns);
+      gufo::server::Logger::LogFormatted(
+          gufo::server::LogLevel::kInfo, tag,
+          "expert reads drive %zu (%s): %.2f GB/s while busy, busy %.1f%% of "
+          "wall, %.2f in flight while busy, %.0f KiB a read, %.2f MiB/token",
+          d, d ? "tails" : "model", busy ? ds.bytes / busy : 0.0,
+          wall > 0 ? 100.0 * busy / wall : 0.0,
+          busy ? static_cast<double>(ds.depth_ns) / busy : 0.0,
+          static_cast<double>(ds.bytes) / ds.reads / 1024.0,
+          tokens ? static_cast<double>(ds.bytes) / tokens / (1u << 20) : 0.0);
+    }
+    store->logged_at = now;
     store->logged_stats = s;
     store->logged_tokens = store->stats.tokens;
   }

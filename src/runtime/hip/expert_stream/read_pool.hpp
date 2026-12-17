@@ -375,6 +375,24 @@ public:
    * them into its statistics from its own thread. */
   uint64_t TakeOrphaned() { return orphaned_.exchange(0); }
 
+  /* Per-drive read accounting: drive 0 holds the model files, drive 1 the
+   * expert-tails file. busy_ns is the time with at least one of the drive's
+   * reads in flight, depth_ns the integral of reads in flight over time. */
+  struct DriveStats {
+    uint64_t bytes = 0, reads = 0, busy_ns = 0, depth_ns = 0;
+  };
+  void SetTailFile(platform::PlatformFile file) {
+    std::lock_guard lock(drive_mutex_);
+    tail_file_ = file;
+  }
+  std::array<DriveStats, 2> TakeDriveStats() {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    std::array<DriveStats, 2> out = drive_stats_;
+    drive_stats_ = {};
+    return out;
+  }
+
   /* Idle for the caller's fast path: no phase is running and no prefetch
    * task is queued or in flight. A job whose tasks all completed still
    * waits for the next phase to resolve it. */
@@ -455,6 +473,7 @@ private:
     auto* buffer = reinterpret_cast<uint8_t*>((raw + kDirectAlign - 1) /
                                               kDirectAlign * kDirectAlign);
     uint64_t skip = 0;
+    const int drive = DriveBegin(task.file);
     const bool direct =
         read_direct(task.direct, buffer, task.bytes, task.offset, &skip);
     if (direct)
@@ -463,8 +482,11 @@ private:
       skip = 0;
       ++buffered_reads_;
     }
-    if (!direct && !read_all(task.file, buffer, task.bytes, task.offset))
+    if (!direct && !read_all(task.file, buffer, task.bytes, task.offset)) {
+      DriveEnd(drive, 0);
       return false;
+    }
+    DriveEnd(drive, task.bytes);
     {
       // Device work of this thread's own: a remap barrier elsewhere waits
       // for it and holds the next upload back (RemapBarrier).
@@ -574,6 +596,38 @@ private:
   bool stopping_ = false;
   std::atomic<uint64_t> direct_reads_{0}, buffered_reads_{0};
   std::atomic<uint64_t> orphaned_{0};
+  std::mutex drive_mutex_;
+  platform::PlatformFile tail_file_ = platform::kInvalidFile;
+  std::array<DriveStats, 2> drive_stats_{};
+  std::array<uint32_t, 2> drive_inflight_{};
+  std::chrono::steady_clock::time_point drive_last_ =
+      std::chrono::steady_clock::now();
+
+  void AdvanceDrives(std::chrono::steady_clock::time_point now) {
+    const auto dt = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - drive_last_)
+            .count());
+    for (size_t d = 0; d < drive_stats_.size(); ++d)
+      if (drive_inflight_[d]) {
+        drive_stats_[d].busy_ns += dt;
+        drive_stats_[d].depth_ns += dt * drive_inflight_[d];
+      }
+    drive_last_ = now;
+  }
+  int DriveBegin(platform::PlatformFile file) {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    const int drive = platform::FileValid(tail_file_) && file == tail_file_;
+    ++drive_inflight_[drive];
+    return drive;
+  }
+  void DriveEnd(int drive, uint64_t bytes) {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    --drive_inflight_[drive];
+    drive_stats_[drive].bytes += bytes;
+    ++drive_stats_[drive].reads;
+  }
 };
 
 }  // namespace gufo::expert_stream
