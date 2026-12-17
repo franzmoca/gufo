@@ -95,7 +95,7 @@ __device__ __forceinline__ void gemv_rows(
                   F::Dot(acc_up[c], wv, t, xr + c * x_stride + blk * 256);
         }
       }
-    } else if constexpr (kCols > 1 && kByteBlocks<kType>) {
+    } else if constexpr (kCols > 1 && kRowBlocks<kType>) {
       /* Multi-row Q8_0 and MXFP8 (plain n=2, fused SwiGLU n=2..4):
        * software-pipeline the next block's weight loads ahead of decoding and
        * FMAs. */
@@ -130,7 +130,7 @@ __device__ __forceinline__ void gemv_rows(
                   F::Dot(acc_up[c], wv, t, xr + c * x_stride + blk * 256);
         }
       }
-    } else if constexpr (kCols == 1 && kByteBlocks<kType>) {
+    } else if constexpr (kCols == 1 && kRowBlocks<kType>) {
       /* Single-row Q8_0 and MXFP8: keep U blocks of weight loads in flight per
        * lane before decoding and accumulating in exact block order. */
       constexpr int U = kSwiGLU ? 2 : 4;
@@ -537,7 +537,7 @@ void launch(const void* w, const void* w_up, float limit, const float* x,
   constexpr uint32_t kRows = (kWave / Format<kType>::kTasks) * (kWaves / S);
   const uint32_t blocks = (m + kRows - 1) / kRows;
   const auto* w2 = static_cast<const uint8_t*>(second.w);
-  if constexpr ((kType == 13 || kType == 12 || kByteBlocks<kType> ||
+  if constexpr ((kType == 13 || kType == 12 || kRowBlocks<kType> ||
                  kType == 14) &&
                 kCols > 1) {
     /* Plain Q5_K and Q4_K rows from 2 tokens, plain and paired Q6_K, Q8_0
@@ -676,6 +676,9 @@ int run(int type, const void* w, const void* w_up, float limit, const float* x,
     case 43:
       return dispatch<43>(w, w_up, limit, x, y, m, k, rows_per_x, slices,
                           second, tokens);
+    case 30:
+      return dispatch<30>(w, w_up, limit, x, y, m, k, rows_per_x, slices,
+                          second, tokens);
     default:
       return 1;
   }
@@ -695,6 +698,8 @@ uint64_t matrix_bytes(int type, uint32_t m, uint32_t k) {
       return blocks * Format<14>::kBlockBytes;
     case 43:
       return blocks * Format<43>::kBlockBytes;
+    case 30:
+      return blocks * Format<30>::kBlockBytes;
     default:
       return 0;
   }
@@ -888,7 +893,7 @@ __device__ __forceinline__ float Group64Sum(float v, int wave, int g,
   return total;
 }
 
-/* Quantizes each 256-value super-block of src (Q8_0, Q4_K, Q5_K or Q6_K) into
+/* Quantizes each 256-value super-block of src (a type of run()) into
  * Q2_S64 (72 bytes): four FP16 scales for the 64-value groups and 64 bytes of
  * Lloyd-Max 2-bit symmetric codes {-3, -1, +1, +3}. */
 template<int kType>
@@ -1753,6 +1758,12 @@ extern "C" int ds41_v41_quantize_q2s64(int src_type, const void* src, void* dst,
     case 14:
       quantize_q2s64_kernel<14><<<m, 256>>>(s, d, m, blocks_per_row);
       break;
+    case 30:
+      quantize_q2s64_kernel<30><<<m, 256>>>(s, d, m, blocks_per_row);
+      break;
+    case 43:
+      quantize_q2s64_kernel<43><<<m, 256>>>(s, d, m, blocks_per_row);
+      break;
     default:
       return 1;
   }
@@ -1854,6 +1865,14 @@ extern "C" int ds41_v41_markov_q4_finish(
         break;
       case 14:
         exact_rerank_markov_kernel<14>
+            <<<kMarkovRerankTop, 256>>>(ew, head_x, k, sc);
+        break;
+      case 30:
+        exact_rerank_markov_kernel<30>
+            <<<kMarkovRerankTop, 256>>>(ew, head_x, k, sc);
+        break;
+      case 43:
+        exact_rerank_markov_kernel<43>
             <<<kMarkovRerankTop, 256>>>(ew, head_x, k, sc);
         break;
       default:

@@ -257,9 +257,48 @@ struct Format<43> {  // MXFP8, eight 33-byte blocks per 256 values
   }
 };
 
-/* Formats whose task is one whole 32-value block of nine words. */
+template<>
+struct Format<30> {  // BF16, the output head of a lossless build
+  static constexpr int kBlockBytes = 512;
+  static constexpr int kTasks = 8;
+  struct SplitRaw {
+    uint4 v[4];
+  };
+  static __device__ __forceinline__ SplitRaw LoadSplit(const uint8_t* b,
+                                                       int t) {
+    const auto* p = reinterpret_cast<const uint4*>(b + 64 * t);
+    return {{p[0], p[1], p[2], p[3]}};
+  }
+  static __device__ __forceinline__ void DecodeSplit(const SplitRaw& raw, int,
+                                                     float (&w)[32]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t word[4] = {raw.v[i].x, raw.v[i].y, raw.v[i].z, raw.v[i].w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        w[8 * i + 2 * j] = __uint_as_float(word[j] << 16);
+        w[8 * i + 2 * j + 1] = __uint_as_float(word[j] & 0xffff0000u);
+      }
+    }
+  }
+  static __device__ __forceinline__ void Decode(const uint8_t* b, int t,
+                                                float (&w)[32]) {
+    DecodeSplit(LoadSplit(b, t), t, w);
+  }
+  static __device__ __forceinline__ float Dot(float acc, const float (&w)[32],
+                                              int t, const float* x) {
+    return Format<8>::Dot(acc, w, t, x);
+  }
+  static __device__ __forceinline__ void Dot4(float* acc, const float (&w)[32],
+                                              int t, const float* x0,
+                                              uint64_t x_stride) {
+    Format<8>::Dot4(acc, w, t, x0, x_stride);
+  }
+};
+
+/* Formats whose task is 32 consecutive values. */
 template<int kType>
-inline constexpr bool kByteBlocks = kType == 8 || kType == 43;
+inline constexpr bool kRowBlocks = kType == 8 || kType == 30 || kType == 43;
 
 }  // namespace
 

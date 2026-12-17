@@ -1,5 +1,5 @@
 // Decode matvec bandwidth on the V4.1 Flash dense shapes (Q5_K, or the
-// type named by the argument: Q6_K, Q8_0, MXFP8) and routed
+// type named by the argument: Q6_K, Q8_0, MXFP8, BF16) and routed
 // expert shapes: the vendored mmvq path (Q8_1 activations) against
 // ds41_v41_gemv at every slice count and ds41_v41_gemv_experts.
 // Weights rotate through copies larger than the caches, so every launch reads
@@ -100,6 +100,8 @@ int main(int argc, char** argv) {
     dense = {8, 34, 32, 0};
   else if (argc > 1 && std::strcmp(argv[1], "MXFP8") == 0)
     dense = {43, 33, 32, 0};
+  else if (argc > 1 && std::strcmp(argv[1], "BF16") == 0)
+    dense = {30, 64, 32, 0};
   else if (argc > 1 && std::strcmp(argv[1], "Q5_K") != 0)
     return 2;
   const Shape shapes[] = {
@@ -148,9 +150,10 @@ int main(int argc, char** argv) {
       (void)hipEventElapsedTime(&ms, a, b);
       return ms * 1000.0 / iters;
     };
-    /* The vendored kernels have no MXFP8: its mmvq column is empty. */
+    /* The vendored kernels have no MXFP8 or BF16: their mmvq column is empty.
+     */
     const double us_mmvq =
-        dense.type == 43 ? INFINITY
+        dense.type == 43 || dense.type == 30 ? INFINITY
         : s.rows_per_x
             ? time([&](void* p) {
                 ds41_mmq_grouped_vec_typed(dense.type, p, x, y0, s.rows_per_x,
