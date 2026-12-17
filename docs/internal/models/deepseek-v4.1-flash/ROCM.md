@@ -265,6 +265,7 @@ oracle ([QUALITY.md](QUALITY.md)).
 | `dspark_reference.py`, `vision_reference.py` | Oracles for one DSpark draft and the vision encoder |
 | `engram_split.py` | Sets the shard position an Engram table records |
 | `pack_expert_tails.py`, `expert_histogram.py` | The two expert-store sidecars above |
+| `requantize_dense.py` | A copy of a build with its dense `Q8_0` layer weights as `Q6_K`: faster, lossy (see [EXPERIMENTS.md](EXPERIMENTS.md)) |
 | `ds41_load_probe` | Memory plan; teacher-forced logits (`--decode IDS [--batch] --out DIR`); `--spec-check`, `--joint-check`, `--replay-check`, `--dspark-dump` |
 | `ds41_f16_bench`, `ds41_gemv_bench`, `ds41_vision_probe` | Batched (FP16) and single-token kernel benchmarks; vision encoder dumps |
 
