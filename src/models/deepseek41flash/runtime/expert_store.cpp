@@ -194,6 +194,20 @@ ds41_expert_store* ds41_expert_store_create(const ds41_model* model,
   /* A higher cap keeps once-popular experts past their topic: in a cache that
    * holds 38% of the experts it read 5% more per token. */
   policy.max_class = 3.0;
+  /* Reclaim ~1.4 GiB of staging (from ~2.87 GiB at 17.9 MiB/expert) back into
+   * the expert cache; large prompts already spill into direct/borrowed slots.
+   */
+  uint64_t max_expert_bytes = 0;
+  for (const auto& pieces : layout.layers) {
+    uint64_t sum = 0;
+    for (const auto& p : pieces)
+      sum += p.bytes;
+    max_expert_bytes = std::max(max_expert_bytes, sum);
+  }
+  if (max_expert_bytes >= (16ull << 20)) {
+    policy.demand_stage_rows = 32;
+    policy.prefetch_stage_rows = 48;
+  }
   owner->store = gufo::expert_stream::Store::Create(layout, policy);
   if (!owner->store)
     return nullptr;
