@@ -381,6 +381,7 @@ struct Store::Impl {
   std::condition_variable warm_cv;
   bool warm_armed = false;
   bool warm_stopping = false;
+  platform::PlatformFile warm_tail = platform::kInvalidFile;
   std::chrono::steady_clock::time_point warm_until{};
   std::mutex pred_mutex;
   std::condition_variable pred_cv, pred_done;
@@ -1382,6 +1383,10 @@ bool Store::AttachTails(const char* path) {
   }
   store->tail = tail;
   store->readers->SetTailFile(store->tail_file);
+  if (platform::FileValid(store->tail_direct)) {
+    std::lock_guard lock(store->warm_mutex);
+    store->warm_tail = store->tail_direct;
+  }
   gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, tag,
                                      "expert tails %s: %.2f GiB, %.0f%% of "
                                      "each expert read from the model file",
@@ -1848,8 +1853,11 @@ void WarmWork(Store::Impl* store) {
         store->warm_armed = false;
         break;
       }
+      const platform::PlatformFile tail = store->warm_tail;
       lock.unlock();
       (void)read_at(file, page, kDirectAlign, offset);
+      if (platform::FileValid(tail))
+        (void)read_at(tail, page, kDirectAlign, 0);
       lock.lock();
     }
     if (store->warm_stopping)
