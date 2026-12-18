@@ -189,6 +189,18 @@ bool ds41_expert_store_decode_prefetch(const ds41_expert_store* store) {
   return store && store->store->DecodePrefetchTasks() > 0;
 }
 
+bool ds41_expert_store_attach_heads(ds41_expert_store* store,
+                                    const char* path) {
+  if (!store || !path)
+    return false;
+  if (store->store->AttachHeads(path))
+    return true;
+  fprintf(stderr,
+          "ds41: expert heads files are built by "
+          "tools/models/deepseek41flash/pack_expert_tails.py --heads-out\n");
+  return false;
+}
+
 gufo::expert_stream::Store* ds41_expert_store_handle(ds41_expert_store* store) {
   return store ? store->store.get() : nullptr;
 }

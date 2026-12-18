@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/platform/os/async_reader.hpp"
 #include "src/platform/os/fs.hpp"
 #include "src/runtime/hip/expert_stream/file_reads.hpp"
 #include "src/runtime/hip/expert_stream/store.hpp"
@@ -150,6 +151,15 @@ public:
       Stop();
       throw;
     }
+    seq_readers_[0] = platform::AsyncReader::Create(64);
+    seq_readers_[1] = platform::AsyncReader::Create(64);
+    if (seq_readers_[0] && seq_readers_[1]) {
+      const size_t arena_bytes =
+          size_t{kReadWorkers / 2} * (kReadBytes + 2 * kDirectAlign) +
+          kDirectAlign;
+      seq_arena_[0].resize(arena_bytes);
+      seq_arena_[1].resize(arena_bytes);
+    }
   }
   ~ReadPool() {
     Stop();
@@ -228,7 +238,7 @@ public:
 
   bool RunPhase(uint64_t next, const std::vector<ReadTask>& tasks,
                 bool (*overlap)(void*, const Overlap*), void* overlap_context,
-                const Overlap& info) {
+                const Overlap& info, bool sequential = false) {
     /* A phase runs once per layer of every pass and decode step, so it wakes
      * only as many workers as it has tasks: waking all 32 for a few reads
      * queued them on the mutex ahead of the thread that launches the model's
@@ -236,6 +246,88 @@ public:
      * prompt 5% against 16 workers (now level). It ends once its tasks
      * finished and no prefetch task is in flight: a worker busy with one
      * joins the phase when that task ends. */
+    if (sequential && !tasks.empty() && seq_readers_[0] && seq_readers_[1]) {
+      bool use_seq = false;
+      platform::PlatformFile tail_fd = platform::kInvalidFile;
+      {
+        std::lock_guard lock(mutex_);
+        if (pf_inflight_ == 0 && adopted_inflight_ == 0 &&
+            coordinated_inflight_ == 0 && !pf_run_) {
+          use_seq = std::all_of(
+              tasks.begin(), tasks.end(),
+              [](const ReadTask& t) { return platform::FileValid(t.direct); });
+          if (use_seq) {
+            demand_ = &tasks;
+            demand_next_ = tasks.size();
+            demand_done_ = 0;
+            phase_failed_.store(false);
+            tail_fd = dispatch_tail_;
+          }
+        }
+      }
+      if (use_seq) {
+        std::array<std::vector<const ReadTask*>, 2> by_drive;
+        for (const ReadTask& t : tasks) {
+          const int d = platform::FileValid(tail_fd) && t.file == tail_fd;
+          by_drive[d].push_back(&t);
+        }
+        const auto by_lba = [](const ReadTask* a, const ReadTask* b) {
+          return a->direct != b->direct
+                     ? std::less<platform::PlatformFile>()(a->direct, b->direct)
+                     : a->offset < b->offset;
+        };
+        for (auto& v : by_drive)
+          if (!std::is_sorted(v.begin(), v.end(), by_lba))
+            std::sort(v.begin(), v.end(), by_lba);
+        constexpr uint32_t kHalf = kReadWorkers / 2;
+        std::atomic<bool> seq_ok{true};
+        std::thread t0, t1;
+        if (!by_drive[0].empty())
+          t0 = std::thread([&] {
+            if (!RunSequentialDrive(0, by_drive[0], 0, kHalf))
+              seq_ok.store(false);
+          });
+        if (!by_drive[1].empty())
+          t1 = std::thread([&] {
+            if (!RunSequentialDrive(1, by_drive[1], kHalf, kHalf))
+              seq_ok.store(false);
+          });
+        const bool overlap_ok = !overlap || overlap(overlap_context, &info);
+        const auto wait_start = std::chrono::steady_clock::now();
+        if (t0.joinable())
+          t0.join();
+        if (t1.joinable())
+          t1.join();
+        last_wait_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - wait_start)
+                            .count();
+        bool should_wake = false;
+        {
+          std::lock_guard lock(mutex_);
+          demand_ = nullptr;
+          demand_next_ = 0;
+          demand_done_ = 0;
+          std::shared_ptr<PrefetchJob> resume;
+          if (pending_ && pending_->window == next)
+            resume = std::move(pending_);
+          else if (parked_ && parked_->window == next)
+            resume = std::move(parked_);
+          pending_.reset();
+          parked_.reset();
+          if (resume) {
+            pf_ = std::move(resume);
+            pf_next_ = pf_->taken;
+            pf_run_ = true;
+            ++wake_;
+          }
+          should_wake = resume != nullptr ||
+                        (pf_run_ && pf_ && pf_next_ < pf_->tasks.size());
+        }
+        if (should_wake)
+          start_.notify_all();
+        return overlap_ok && seq_ok.load();
+      }
+    }
     {
       std::lock_guard lock(mutex_);
       demand_ = &tasks;
@@ -490,6 +582,176 @@ private:
         thread.join();
   }
 
+  /* Single-submitter io_uring sweep for one drive: submits 4 KiB-aligned direct
+   * reads in strict ascending LBA order at up to `buf_count` in flight so NVMe
+   * sequential prefetchers stay engaged, staging into a dedicated plain host
+   * arena (io_uring O_DIRECT into hipHostMalloc buffers can return stale bytes
+   * on ROCm/gfx1151) and uploading onto the pool's streams. Bridges only tiny
+   * gaps (<= 1 MiB, such as the ~300 KiB bulk overlap band in packed v2 heads)
+   * with discard reads so the NVMe prefetcher stays engaged without scanning
+   * across ~9-10 MiB cached experts. */
+  bool RunSequentialDrive(int drive, const std::vector<const ReadTask*>& list,
+                          uint32_t buf_base, uint32_t buf_count) {
+    if (hipSetDevice(device_) != hipSuccess)
+      return false;
+    const mem::DeviceWorkScope device_work;
+    platform::AsyncReader* reader = seq_readers_[drive].get();
+    const size_t slot_stride = kReadBytes + 2 * kDirectAlign;
+    const size_t need_arena = size_t{buf_count} * slot_stride + kDirectAlign;
+    if (!reader || buf_count == 0 || seq_arena_[drive].size() < need_arena)
+      return false;
+    constexpr uint64_t kMaxBridgeBytes = 1ull << 20;
+    struct SlotState {
+      const ReadTask* task = nullptr;
+      uint8_t* aligned_buf = nullptr;
+      uint64_t skip = 0;
+      uint64_t need = 0;
+      uint64_t req_len = 0;
+      bool discard = false;
+      bool has_event = false;
+    };
+    std::vector<SlotState> slots(buf_count);
+    std::vector<uint32_t> free_slots;
+    free_slots.reserve(buf_count);
+    const uintptr_t arena_base =
+        (reinterpret_cast<uintptr_t>(seq_arena_[drive].data()) + kDirectAlign -
+         1) /
+        kDirectAlign * kDirectAlign;
+    for (uint32_t s = 0; s < buf_count; ++s) {
+      slots[s].aligned_buf =
+          reinterpret_cast<uint8_t*>(arena_base + size_t{s} * slot_stride);
+      free_slots.push_back(s);
+    }
+    std::vector<platform::AsyncReadRequest> batch;
+    std::vector<platform::AsyncReadCompletion> comps(buf_count);
+    batch.reserve(buf_count);
+
+    size_t idx = 0;
+    uint32_t inflight = 0;
+    platform::PlatformFile prev_file = platform::kInvalidFile;
+    uint64_t prev_end = 0;
+    uint64_t local_reads = 0;
+    bool ok = true;
+
+    while ((idx < list.size() || inflight > 0) && ok) {
+      batch.clear();
+      while (idx < list.size() && !free_slots.empty() && inflight < buf_count) {
+        const uint32_t s = free_slots.back();
+        if (slots[s].has_event) {
+          if (hipEventSynchronize(events_[buf_base + s]) != hipSuccess) {
+            ok = false;
+            break;
+          }
+          slots[s].has_event = false;
+        }
+        const ReadTask* t = list[idx];
+        const uint64_t aligned_off = t->offset / kDirectAlign * kDirectAlign;
+        const uint64_t skip = t->offset - aligned_off;
+        const uint64_t need = skip + t->bytes;
+        const uint64_t len =
+            (need + kDirectAlign - 1) / kDirectAlign * kDirectAlign;
+        if (platform::FileValid(prev_file) && t->direct == prev_file &&
+            aligned_off > prev_end &&
+            aligned_off - prev_end <= kMaxBridgeBytes) {
+          const uint64_t bridge = std::min(aligned_off - prev_end, kReadBytes);
+          slots[s].task = nullptr;
+          slots[s].skip = 0;
+          slots[s].need = bridge;
+          slots[s].req_len = bridge;
+          slots[s].discard = true;
+          batch.push_back({t->direct, prev_end, static_cast<uint32_t>(bridge),
+                           slots[s].aligned_buf, s});
+          prev_end += bridge;
+        } else {
+          slots[s].task = t;
+          slots[s].skip = skip;
+          slots[s].need = need;
+          slots[s].req_len = len;
+          slots[s].discard = false;
+          batch.push_back({t->direct, aligned_off, static_cast<uint32_t>(len),
+                           slots[s].aligned_buf, s});
+          if (t->direct != prev_file || aligned_off + len > prev_end) {
+            prev_file = t->direct;
+            prev_end = aligned_off + len;
+          }
+          ++idx;
+        }
+        free_slots.pop_back();
+        ++inflight;
+      }
+      if (!ok)
+        break;
+      if (!batch.empty()) {
+        if (!reader->Submit(batch.data(),
+                            static_cast<uint32_t>(batch.size()))) {
+          ok = false;
+          break;
+        }
+        DriveBeginBatch(drive, static_cast<uint32_t>(batch.size()));
+      }
+      if (inflight == 0)
+        break;
+      const int got = reader->Wait(comps.data(), buf_count, 1);
+      if (got <= 0) {
+        ok = false;
+        break;
+      }
+      uint64_t batch_bytes = 0;
+      for (int i = 0; i < got; ++i) {
+        const uint32_t s = static_cast<uint32_t>(comps[i].user_data);
+        SlotState& st = slots[s];
+        if (comps[i].result < static_cast<int64_t>(st.need)) {
+          ok = false;
+        } else {
+          batch_bytes += st.req_len;
+          ++local_reads;
+          if (!st.discard && st.task && st.task->destination) {
+            if (hipMemcpyAsync(st.task->destination, st.aligned_buf + st.skip,
+                               st.task->bytes, hipMemcpyHostToDevice,
+                               streams_[buf_base + s]) != hipSuccess ||
+                hipEventRecord(events_[buf_base + s], streams_[buf_base + s]) !=
+                    hipSuccess ||
+                hipEventSynchronize(events_[buf_base + s]) != hipSuccess)
+              ok = false;
+            if (st.task->job_bytes)
+              st.task->job_bytes->fetch_add(st.task->bytes);
+          }
+        }
+        free_slots.push_back(s);
+        --inflight;
+      }
+      DriveEndBatch(drive, batch_bytes, static_cast<uint32_t>(got));
+    }
+    // Drain any in-flight io_uring reads on error before freeing stack slots.
+    while (inflight > 0) {
+      const int got = reader->Wait(comps.data(), buf_count, 1);
+      if (got <= 0)
+        break;
+      inflight -= static_cast<uint32_t>(got);
+      DriveEndBatch(drive, 0, static_cast<uint32_t>(got));
+    }
+    for (uint32_t s = 0; s < buf_count; ++s) {
+      if (slots[s].has_event &&
+          hipEventSynchronize(events_[buf_base + s]) != hipSuccess)
+        ok = false;
+    }
+    direct_reads_.fetch_add(local_reads);
+    return ok;
+  }
+
+  void DriveBeginBatch(int drive, uint32_t count) {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    drive_inflight_[drive] += count;
+  }
+  void DriveEndBatch(int drive, uint64_t bytes, uint32_t count) {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    drive_inflight_[drive] -= count;
+    drive_stats_[drive].bytes += bytes;
+    drive_stats_[drive].reads += count;
+  }
+
   bool RunTask(const ReadTask& task, uint32_t index) {
     const uintptr_t raw = reinterpret_cast<uintptr_t>(buffers_[index]);
     auto* buffer = reinterpret_cast<uint8_t*>((raw + kDirectAlign - 1) /
@@ -615,6 +877,8 @@ private:
   std::vector<std::thread> threads_;
   std::array<hipStream_t, kReadWorkers> streams_{};
   std::array<hipEvent_t, kReadWorkers> events_{};
+  std::array<std::unique_ptr<platform::AsyncReader>, 2> seq_readers_{};
+  std::array<std::vector<uint8_t>, 2> seq_arena_{};
   std::mutex mutex_;
   std::condition_variable start_, done_, pf_idle_;
   const std::vector<ReadTask>* demand_ = nullptr;
