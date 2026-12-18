@@ -296,6 +296,7 @@ public:
     for (size_t i = 0, n = std::min(tasks.size(), threads_.size()); i < n; ++i)
       start_.notify_one();
     const bool overlap_ok = !overlap || overlap(overlap_context, &info);
+    bool should_wake = false;
     {
       const auto wait_start = std::chrono::steady_clock::now();
       std::unique_lock lock(mutex_);
@@ -322,11 +323,14 @@ public:
         pf_run_ = true;
         ++wake_;
       }
+      should_wake =
+          resume != nullptr || (pf_run_ && pf_ && pf_next_ < pf_->tasks.size());
     }
     /* Also wakes the workers the phase left asleep, whose older wake count
      * lets them join the resumed job: without them a cold 1500-token prompt
      * prefetched less and ran 12% slower. */
-    start_.notify_all();
+    if (should_wake)
+      start_.notify_all();
     return overlap_ok && !phase_failed_.load();
   }
 
@@ -363,6 +367,7 @@ public:
       pf_next_ = 0;
       pf_run_ = true;
       ++wake_;
+      lock.unlock();
       for (size_t i = 0; i < wake; ++i)
         start_.notify_one();
       return true;
