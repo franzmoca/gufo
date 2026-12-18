@@ -24,6 +24,7 @@ Layout (little endian):
     per layer: u64 first record offset, u64 record bytes.
   records: layer L's expert e at first_record[L] + e * record_bytes[L].
 """
+from concurrent.futures import ThreadPoolExecutor
 import argparse
 import fcntl
 import hashlib
@@ -43,8 +44,12 @@ MAX_EXPERT = 384
 N_LAYER = 40
 ALIGN = 4096
 HEADER = 8192
+HEADER_V2 = 40960  # 8 KiB metadata + up to 32 KiB uint16 slot_of[layer][expert]
 MAGIC = b"GUFOETL1"
 VERSION = 1
+VERSION_V2 = 2
+FLAG_IS_HEAD = 1
+FLAG_HAS_SLOT_MAP = 2
 FS_IOC_GETFLAGS = 0x80086601
 FS_IOC_SETFLAGS = 0x40086602
 FS_NOCOW_FL = 0x00800000
@@ -109,13 +114,222 @@ def read_direct(fd: int, buf: mmap.mmap, offset: int, size: int) -> memoryview:
     return view[offset - start:offset - start + size]
 
 
+def load_rank_slots(path: Path | None, n_layer: int, n_expert: int) -> list[list[int]]:
+    """Returns slot_of[layer][expert] = on-disk index (0 = hottest), or identity."""
+    if path is None:
+        return [list(range(n_expert)) for _ in range(n_layer)]
+    text = path.read_text()
+    nums = [int(m) for m in re.findall(r"\b\d+\b", re.sub(r"/\*.*?\*/", "", text, flags=re.S))]
+    if len(nums) != n_layer * n_expert:
+        raise SystemExit(f"{path}: expected {n_layer * n_expert} rank entries, got {len(nums)}")
+    order = [[] for _ in range(n_layer)]
+    for idx in nums:
+        order[idx // n_expert].append(idx % n_expert)
+    slot_of = [[0] * n_expert for _ in range(n_layer)]
+    for l in range(n_layer):
+        if len(order[l]) != n_expert or set(order[l]) != set(range(n_expert)):
+            raise SystemExit(f"{path}: layer {l} rank entries are not a permutation")
+        for s, e in enumerate(order[l]):
+            slot_of[l][e] = s
+    return slot_of
+
+
+def build_v2_header(
+    n_layer: int,
+    n_expert: int,
+    start_ppm: int,
+    end_ppm: int,
+    is_head: bool,
+    paths: list[Path],
+    table: dict,
+    first_record: dict,
+    record_bytes: dict,
+    slot_of: list[list[int]],
+) -> bytes:
+    header = bytearray(HEADER_V2)
+    flags = (FLAG_IS_HEAD if is_head else 0) | FLAG_HAS_SLOT_MAP
+    struct.pack_into(
+        "<8sIIIIIII", header, 0, MAGIC, VERSION_V2, n_layer, n_expert,
+        start_ppm, end_ppm, flags, len(paths),
+    )
+    pos = 36
+    for path in paths:
+        struct.pack_into("<Q", header, pos, path.stat().st_size)
+        pos += 8
+    for layer in range(n_layer):
+        for p in range(3):
+            size, start, end, padded, base, shard = table[layer, p]
+            struct.pack_into("<QQQQQI", header, pos, size, start, end, padded, base, shard)
+            pos += 44
+    for layer in range(n_layer):
+        struct.pack_into("<QQ", header, pos, first_record[layer], record_bytes[layer])
+        pos += 16
+    if pos > HEADER:
+        raise SystemExit(f"v2 header metadata overflow: {pos} > {HEADER}")
+    spos = HEADER
+    for layer in range(n_layer):
+        for e in range(n_expert):
+            struct.pack_into("<H", header, spos, slot_of[layer][e])
+            spos += 2
+    if spos > HEADER_V2:
+        raise SystemExit(f"v2 slot map overflow: {spos} > {HEADER_V2}")
+    return bytes(header)
+
+
+def write_all(fd: int, data: memoryview, offset: int) -> None:
+    done = 0
+    total = len(data)
+    while done < total:
+        n = os.pwrite(fd, data[done:], offset + done)
+        if not n:
+            raise OSError("short write")
+        done += n
+
+
+def pack_v2(args, paths: list[Path], spans: dict, n_expert: int) -> int:
+    layers = sorted(spans)
+    head_share = args.head
+    bulk_share = args.bulk_head if args.bulk_head is not None else args.head
+    if not (0.0 < bulk_share <= head_share < 1.0):
+        raise SystemExit("--bulk-head must satisfy 0 < bulk-head <= head < 1")
+    slot_of = load_rank_slots(args.rank_inc, len(layers), n_expert)
+    expert_at = [[0] * n_expert for _ in layers]
+    for l in layers:
+        for e, s in enumerate(slot_of[l]):
+            expert_at[l][s] = e
+
+    head_table, head_first, head_rec = {}, {}, {}
+    tail_table, tail_first, tail_rec = {}, {}, {}
+    h_off = HEADER_V2
+    t_off = HEADER_V2
+    for l in layers:
+        hr = tr = 0
+        for p, (shard, base, size) in enumerate(spans[l]):
+            h_end = -(-int(size * head_share) // ALIGN) * ALIGN
+            t_start = -(-int(size * bulk_share) // ALIGN) * ALIGN
+            if not (0 < t_start <= h_end < size):
+                raise SystemExit(f"layer {l} proj {p}: invalid cuts {t_start}, {h_end} for {size}")
+            hp = pad(h_end)
+            tp = pad(size - t_start)
+            head_table[l, p] = (size, 0, h_end, hp, base, shard)
+            tail_table[l, p] = (size, t_start, size, tp, base, shard)
+            hr += hp
+            tr += tp
+        head_first[l], head_rec[l] = h_off, hr
+        tail_first[l], tail_rec[l] = t_off, tr
+        h_off += hr * n_expert
+        t_off += tr * n_expert
+
+    head_hdr = build_v2_header(
+        len(layers), n_expert, 0, round(head_share * 1e6), True,
+        paths, head_table, head_first, head_rec, slot_of,
+    ) if args.heads_out else None
+    tail_hdr = build_v2_header(
+        len(layers), n_expert, round(bulk_share * 1e6), 1_000_000, False,
+        paths, tail_table, tail_first, tail_rec, slot_of,
+    )
+
+    if args.heads_out:
+        print(f"v2 heads [0..{head_share:.2f}]: {h_off / 2**30:.2f} GiB -> {args.heads_out}")
+    print(f"v2 tails [{bulk_share:.2f}..1.00]: {t_off / 2**30:.2f} GiB -> {args.out}")
+    if args.rank_inc:
+        print(f"ordering experts by rank from {args.rank_inc}")
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    t_tmp = args.out.with_name(args.out.name + ".partial")
+    t_tmp.unlink(missing_ok=True)
+    t_fd = os.open(t_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    if not set_nocow(t_fd):
+        print("note: tails NOCOW not set (fine on xfs/ext4)")
+    h_fd = -1
+    h_tmp = None
+    if args.heads_out:
+        args.heads_out.parent.mkdir(parents=True, exist_ok=True)
+        h_tmp = args.heads_out.with_name(args.heads_out.name + ".partial")
+        h_tmp.unlink(missing_ok=True)
+        h_fd = os.open(h_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        set_nocow(h_fd)
+
+    src = [os.open(p, os.O_RDONLY) for p in paths]
+    max_proj = max(spans[l][p][2] * n_expert for l in layers for p in range(3))
+    proj_buf = bytearray(max_proj)
+    max_h_layer = max(head_rec[l] * n_expert for l in layers) if args.heads_out else 0
+    max_t_layer = max(tail_rec[l] * n_expert for l in layers)
+    h_buf = bytearray(max_h_layer) if args.heads_out else None
+    t_buf = bytearray(max_t_layer)
+    try:
+        os.ftruncate(t_fd, t_off)
+        write_all(t_fd, memoryview(tail_hdr), 0)
+        if h_fd >= 0:
+            os.ftruncate(h_fd, h_off)
+            write_all(h_fd, memoryview(head_hdr), 0)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for l in layers:
+                h_view = memoryview(h_buf)[:head_rec[l] * n_expert] if h_buf is not None else None
+                t_view = memoryview(t_buf)[:tail_rec[l] * n_expert]
+                for p, (shard, base, size) in enumerate(spans[l]):
+                    total_p = size * n_expert
+                    pv = memoryview(proj_buf)[:total_p]
+                    done = 0
+                    while done < total_p:
+                        got = os.preadv(src[shard], [pv[done:]], base + done)
+                        if not got:
+                            raise OSError("short read")
+                        done += got
+                    _, _, h_end, hp, _, _ = head_table[l, p]
+                    _, t_start, _, tp, _, _ = tail_table[l, p]
+                    h_poff = sum(head_table[l, q][3] for q in range(p))
+                    t_poff = sum(tail_table[l, q][3] for q in range(p))
+                    t_len = size - t_start
+                    hr = head_rec[l]
+                    tr = tail_rec[l]
+                    for s in range(n_expert):
+                        e = expert_at[l][s]
+                        eb = e * size
+                        if h_view is not None:
+                            dst_h = s * hr + h_poff
+                            h_view[dst_h:dst_h + h_end] = pv[eb:eb + h_end]
+                        dst_t = s * tr + t_poff
+                        t_view[dst_t:dst_t + t_len] = pv[eb + t_start:eb + size]
+                    pv.release()
+                futs = [pool.submit(write_all, t_fd, t_view, tail_first[l])]
+                if h_fd >= 0 and h_view is not None:
+                    futs.append(pool.submit(write_all, h_fd, h_view, head_first[l]))
+                for f in futs:
+                    f.result()
+                t_view.release()
+                if h_view is not None:
+                    h_view.release()
+                print(f"\r  packed layer {l + 1:2d}/{len(layers)}", end="", flush=True)
+        os.fsync(t_fd)
+        if h_fd >= 0:
+            os.fsync(h_fd)
+    finally:
+        for fd in src:
+            os.close(fd)
+        os.close(t_fd)
+        if h_fd >= 0:
+            os.close(h_fd)
+    os.replace(t_tmp, args.out)
+    if h_tmp is not None:
+        os.replace(h_tmp, args.heads_out)
+    print("\ndone")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", type=Path, required=True, help="first backbone GGUF shard")
     parser.add_argument("--out", type=Path, required=True,
                         help="output file on the second drive; link it as MODEL.gguf.expert-tails")
+    parser.add_argument("--heads-out", type=Path, default=None,
+                        help="optional v2 packed heads file on the first drive; link as MODEL.gguf.expert-heads")
     parser.add_argument("--head", type=float, default=0.5,
-                        help="smallest share of each projection read from the GGUF (default 0.5)")
+                        help="smallest share of each projection read from the first drive during decode (default 0.5)")
+    parser.add_argument("--bulk-head", type=float, default=None,
+                        help="optional v2 head share for bulk/prefill reads (<= --head); creates an overlapping band [bulk-head..head] on both drives")
+    parser.add_argument("--rank-inc", type=Path, default=None,
+                        help="optional v2 expert_rank.inc file; stores each layer's experts sorted hottest-first")
     args = parser.parse_args()
     if not 0.0 < args.head < 1.0:
         parser.error("--head must be between 0 and 1")
@@ -124,6 +338,8 @@ def main() -> int:
     layers = sorted(spans)
     if layers != list(range(N_LAYER)):
         raise SystemExit(f"expected expert layers 0-{N_LAYER - 1}")
+    if args.heads_out is not None or args.bulk_head is not None or args.rank_inc is not None:
+        return pack_v2(args, paths, spans, n_expert)
 
     # Per layer and projection: cut, padded tail; per layer: record bytes and offsets.
     table, first_record, record_bytes = {}, {}, {}
