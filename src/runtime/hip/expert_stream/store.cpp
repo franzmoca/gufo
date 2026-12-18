@@ -284,9 +284,10 @@ struct Source {
  * (Store::AttachTails): bytes from `cut` to the end of each
  * expert's projection, at first + expert * stride. */
 struct TailSource {
-  uint64_t cut = 0;
-  uint64_t first = 0;
-  uint64_t stride = 0;
+  uint64_t start = 0;   // byte offset in the projection where this slice starts
+  uint64_t end = 0;     // byte offset in the projection where this slice ends
+  uint64_t first = 0;   // first record's slice offset in the packed file
+  uint64_t stride = 0;  // bytes between consecutive records in the packed file
 };
 
 /* A recorded router prediction: the ids live in caller-owned pinned memory
@@ -419,8 +420,13 @@ struct Store::Impl {
    * split: the head from the model file, the tail from the tails file, so
    * both drives read at once. */
   std::vector<std::array<TailSource, kMaxPieces>> tail;  // per layer
+  std::vector<uint16_t> tail_slot;  // [layer * n_expert + e], empty if identity
   platform::PlatformFile tail_file = platform::kInvalidFile;
   platform::PlatformFile tail_direct = platform::kInvalidFile;
+  std::vector<std::array<TailSource, kMaxPieces>> head;  // per layer (v2)
+  std::vector<uint16_t> head_slot;  // [layer * n_expert + e], empty if identity
+  platform::PlatformFile head_file = platform::kInvalidFile;
+  platform::PlatformFile head_direct = platform::kInvalidFile;
   std::vector<Slot> slots;
   /* Slot sizes: the distinct per-layer expert sizes, ascending. The builds
    * mix block types, so one largest-expert slot size wasted 14-16% of the
@@ -1238,7 +1244,11 @@ namespace {
  * tools/ds41/pack_expert_tails.py writes it. */
 constexpr char kTailMagic[8] = {'G', 'U', 'F', 'O', 'E', 'T', 'L', '1'};
 constexpr uint32_t kTailVersion = 1;
+constexpr uint32_t kTailVersionV2 = 2;
+constexpr uint32_t kTailFlagIsHead = 1;
+constexpr uint32_t kTailFlagHasSlotMap = 2;
 constexpr size_t kTailHeader = 8192;
+constexpr size_t kTailHeaderV2 = 40960;
 
 template<typename T>
 T read_le(const uint8_t* p) {
@@ -1249,60 +1259,97 @@ T read_le(const uint8_t* p) {
 
 }  // namespace
 
-bool Store::AttachTails(const char* path) {
-  Impl* store = impl_.get();
+bool attach_packed(Store::Impl* store, const char* path, bool expect_head) {
   if (!path)
     return false;
   const char* tag = store->policy.log_tag.c_str();
+  const char* kind = expect_head ? "heads" : "tails";
   const uint32_t n_layer = store->n_layer;
   const uint32_t n_pieces = store->n_pieces;
+  const uint32_t n_expert = store->n_expert;
   const auto fail = [&](const char* why) {
     gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kWarn, tag,
-                                       "ignoring expert tails %s: %s", path,
+                                       "ignoring expert %s %s: %s", kind, path,
                                        why);
     return false;
   };
   std::string error;
-  const platform::PlatformFile tails = platform::OpenReadFile(path, &error);
-  if (!platform::FileValid(tails))
+  const platform::PlatformFile fd = platform::OpenReadFile(path, &error);
+  if (!platform::FileValid(fd))
     return fail(error.c_str());
   std::vector<uint8_t> header(kTailHeader);
-  std::vector<std::array<TailSource, kMaxPieces>> tail(n_layer);
-  bool ok = read_all(tails, header.data(), header.size(), 0);
+  std::vector<std::array<TailSource, kMaxPieces>> slices(n_layer);
+  std::vector<uint16_t> slot_of;
+  bool ok = read_all(fd, header.data(), header.size(), 0);
   const uint8_t* h = header.data();
+  const uint32_t version = ok ? read_le<uint32_t>(h + 8) : 0;
   if (!ok || std::memcmp(h, kTailMagic, sizeof(kTailMagic)) != 0 ||
-      read_le<uint32_t>(h + 8) != kTailVersion ||
+      (version != kTailVersion && version != kTailVersionV2) ||
+      (version == kTailVersion && expect_head) ||
       read_le<uint32_t>(h + 12) != n_layer ||
-      read_le<uint32_t>(h + 16) != store->n_expert) {
-    platform::CloseFile(tails);
-    return fail("not a tails file for this model layout");
+      read_le<uint32_t>(h + 16) != n_expert) {
+    platform::CloseFile(fd);
+    return fail("not a packed expert file for this model layout");
   }
-  const uint32_t head_ppm = read_le<uint32_t>(h + 20);
-  const uint32_t n_files = read_le<uint32_t>(h + 24);
-  size_t pos = 28;
+  uint32_t start_ppm = 0, end_ppm = 0, flags = 0, n_files = 0;
+  size_t pos = 0;
+  if (version == kTailVersion) {
+    start_ppm = read_le<uint32_t>(h + 20);
+    end_ppm = 1000000;
+    n_files = read_le<uint32_t>(h + 24);
+    pos = 28;
+  } else {
+    start_ppm = read_le<uint32_t>(h + 20);
+    end_ppm = read_le<uint32_t>(h + 24);
+    flags = read_le<uint32_t>(h + 28);
+    n_files = read_le<uint32_t>(h + 32);
+    pos = 36;
+    if (static_cast<bool>(flags & kTailFlagIsHead) != expect_head) {
+      platform::CloseFile(fd);
+      return fail(expect_head ? "file is a tails file, not heads"
+                              : "file is a heads file, not tails");
+    }
+  }
   std::vector<uint64_t> file_size(n_files);
   for (uint32_t i = 0; i < n_files && pos + 8 <= kTailHeader; ++i, pos += 8)
     file_size[i] = read_le<uint64_t>(h + pos);
-  /* Every piece must match the layout: size, offset in its file, and the
-   * file's size. */
   for (uint32_t l = 0; l < n_layer && ok; ++l)
-    for (uint32_t p = 0; p < n_pieces && ok; ++p, pos += 36) {
-      if (pos + 36 > kTailHeader) {
+    for (uint32_t p = 0; p < n_pieces && ok; ++p) {
+      const size_t entry_bytes = version == kTailVersion ? 36 : 44;
+      if (pos + entry_bytes > kTailHeader) {
         ok = false;
         break;
       }
-      const uint64_t bytes = read_le<uint64_t>(h + pos),
-                     cut = read_le<uint64_t>(h + pos + 8);
-      const uint64_t padded = read_le<uint64_t>(h + pos + 16),
-                     base = read_le<uint64_t>(h + pos + 24);
-      const uint32_t file = read_le<uint32_t>(h + pos + 32);
+      uint64_t bytes = 0, start = 0, end = 0, padded = 0, base = 0;
+      uint32_t file = 0;
+      if (version == kTailVersion) {
+        bytes = read_le<uint64_t>(h + pos);
+        start = read_le<uint64_t>(h + pos + 8);
+        end = bytes;
+        padded = read_le<uint64_t>(h + pos + 16);
+        base = read_le<uint64_t>(h + pos + 24);
+        file = read_le<uint32_t>(h + pos + 32);
+      } else {
+        bytes = read_le<uint64_t>(h + pos);
+        start = read_le<uint64_t>(h + pos + 8);
+        end = read_le<uint64_t>(h + pos + 16);
+        padded = read_le<uint64_t>(h + pos + 24);
+        base = read_le<uint64_t>(h + pos + 32);
+        file = read_le<uint32_t>(h + pos + 40);
+      }
+      pos += entry_bytes;
       const Source& src = store->source[l][p];
       const std::optional<uint64_t> size = platform::FileSizeBytes(src.file);
-      ok = bytes == src.bytes && base == src.offset && cut > 0 && cut < bytes &&
-           padded >= bytes - cut && file < n_files && size &&
+      ok = bytes == src.bytes && base == src.offset && start < end &&
+           end <= bytes && padded >= end - start && file < n_files && size &&
            *size == file_size[file];
-      tail[l][p].cut = cut;
-      tail[l][p].stride = padded;  // the piece size; the record stride follows
+      if (expect_head)
+        ok = ok && start == 0 && end < bytes;
+      else
+        ok = ok && start > 0 && end == bytes;
+      slices[l][p].start = start;
+      slices[l][p].end = end;
+      slices[l][p].stride = padded;
     }
   for (uint32_t l = 0; l < n_layer && ok; ++l, pos += 16) {
     if (pos + 16 > kTailHeader) {
@@ -1313,64 +1360,109 @@ bool Store::AttachTails(const char* path) {
                    record = read_le<uint64_t>(h + pos + 8);
     uint64_t piece = 0;
     for (uint32_t p = 0; p < n_pieces; ++p) {
-      const uint64_t padded = tail[l][p].stride;
-      tail[l][p].first = first + piece;
-      tail[l][p].stride = record;
+      const uint64_t padded = slices[l][p].stride;
+      slices[l][p].first = first + piece;
+      slices[l][p].stride = record;
       piece += padded;
     }
     ok = piece == record && first % kDirectAlign == 0 &&
          record % kDirectAlign == 0;
   }
-  const uint64_t end = tail[n_layer - 1][0].first +
-                       (uint64_t)store->n_expert * tail[n_layer - 1][0].stride;
-  const std::optional<uint64_t> tails_size = platform::FileSizeBytes(tails);
-  if (ok && (!tails_size || *tails_size < end))
+  if (ok && version == kTailVersionV2 && (flags & kTailFlagHasSlotMap)) {
+    const size_t map_bytes = static_cast<size_t>(n_layer) * n_expert * 2;
+    if (kTailHeader + map_bytes > kTailHeaderV2) {
+      ok = false;
+    } else {
+      std::vector<uint8_t> raw(map_bytes);
+      ok = read_all(fd, raw.data(), raw.size(), kTailHeader);
+      slot_of.resize(static_cast<size_t>(n_layer) * n_expert);
+      for (uint32_t l = 0; l < n_layer && ok; ++l) {
+        std::vector<uint8_t> seen(n_expert, 0);
+        for (uint32_t e = 0; e < n_expert && ok; ++e) {
+          const uint16_t s =
+              read_le<uint16_t>(raw.data() + (size_t{l} * n_expert + e) * 2);
+          if (s >= n_expert || seen[s]) {
+            ok = false;
+          } else {
+            seen[s] = 1;
+            slot_of[size_t{l} * n_expert + e] = s;
+          }
+        }
+      }
+    }
+  }
+  const uint64_t end = slices[n_layer - 1][0].first +
+                       (uint64_t)n_expert * slices[n_layer - 1][0].stride;
+  const std::optional<uint64_t> fsize = platform::FileSizeBytes(fd);
+  if (ok && (!fsize || *fsize < end))
     ok = false;
   if (!ok) {
-    platform::CloseFile(tails);
+    platform::CloseFile(fd);
     return fail("it does not match this model's expert tensors; rebuild it");
   }
-  /* Spot check: the tails of a few experts equal the model's bytes. */
   std::vector<uint8_t> a, b;
   for (const auto [l, e] : {std::pair<uint32_t, uint32_t>{0, 0},
-                            {n_layer / 2, store->n_expert / 2},
-                            {n_layer - 1, store->n_expert - 1}})
+                            {n_layer / 2, n_expert / 2},
+                            {n_layer - 1, n_expert - 1}}) {
+    const uint32_t slot =
+        slot_of.empty() ? e : slot_of[size_t{l} * n_expert + e];
     for (uint32_t p = 0; p < n_pieces && ok; ++p) {
       const Source& src = store->source[l][p];
-      const TailSource& t = tail[l][p];
-      const uint64_t n = src.bytes - t.cut;
+      const TailSource& t = slices[l][p];
+      const uint64_t n = t.end - t.start;
       a.resize(n);
       b.resize(n);
       ok = read_all(src.file, a.data(), n,
-                    src.offset + (uint64_t)e * src.bytes + t.cut) &&
-           read_all(tails, b.data(), n, t.first + (uint64_t)e * t.stride) &&
+                    src.offset + (uint64_t)e * src.bytes + t.start) &&
+           read_all(fd, b.data(), n, t.first + (uint64_t)slot * t.stride) &&
            a == b;
     }
+  }
   if (!ok) {
-    platform::CloseFile(tails);
+    platform::CloseFile(fd);
     return fail("its bytes differ from the model's; rebuild it");
   }
   bool direct = false;
   const platform::PlatformFile reopened =
-      platform::ReopenRandomReadFile(tails, direct);
-  store->tail_file = tails;
-  store->owned_files.push_back(tails);
+      platform::ReopenRandomReadFile(fd, direct);
+  platform::PlatformFile file_handle = fd;
+  platform::PlatformFile direct_handle = platform::kInvalidFile;
+  store->owned_files.push_back(fd);
   if (platform::FileValid(reopened)) {
-    (direct ? store->tail_direct : store->tail_file) = reopened;
+    (direct ? direct_handle : file_handle) = reopened;
     store->owned_files.push_back(reopened);
   }
-  store->tail = tail;
-  store->readers->SetTailFile(store->tail_file);
-  if (platform::FileValid(store->tail_direct)) {
-    std::lock_guard lock(store->warm_mutex);
-    store->warm_tail = store->tail_direct;
+  const bool ranked = !slot_of.empty();
+  if (expect_head) {
+    store->head_file = file_handle;
+    store->head_direct = direct_handle;
+    store->head = std::move(slices);
+    store->head_slot = std::move(slot_of);
+  } else {
+    store->tail_file = file_handle;
+    store->tail_direct = direct_handle;
+    store->tail = std::move(slices);
+    store->tail_slot = std::move(slot_of);
+    store->readers->SetTailFile(store->tail_file);
+    if (platform::FileValid(store->tail_direct)) {
+      std::lock_guard lock(store->warm_mutex);
+      store->warm_tail = store->tail_direct;
+    }
   }
-  gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, tag,
-                                     "expert tails %s: %.2f GiB, %.0f%% of "
-                                     "each expert read from the model file",
-                                     path, static_cast<double>(end) / kGiB,
-                                     head_ppm / 1e4);
+  gufo::server::Logger::LogFormatted(
+      gufo::server::LogLevel::kInfo, tag,
+      "expert %s %s (v%u%s): %.2f GiB, [%.0f%%..%.0f%%] of each expert", kind,
+      path, version, ranked ? ", ranked" : "", static_cast<double>(end) / kGiB,
+      start_ppm / 1e4, end_ppm / 1e4);
   return true;
+}
+
+bool Store::AttachTails(const char* path) {
+  return attach_packed(impl_.get(), path, false);
+}
+
+bool Store::AttachHeads(const char* path) {
+  return attach_packed(impl_.get(), path, true);
 }
 
 namespace {
@@ -1385,7 +1477,7 @@ std::array<uint32_t, kMaxPieces> piece_order(const Store::Impl* store,
                                              uint32_t layer);
 void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
                        uint32_t e, uint8_t* dst, std::vector<ReadTask>& tasks,
-                       uint64_t unit);
+                       uint64_t unit, bool bulk = false);
 
 }  // namespace
 
@@ -1455,30 +1547,57 @@ static bool seed_cache(Store::Impl* store) {
 
   std::vector<ReadTask> tasks;
   uint64_t bytes = 0;
+  const bool has_packed = platform::FileValid(store->head_file) ||
+                          platform::FileValid(store->tail_file);
   for (uint32_t l = 0; l < n_layer; ++l) {
     auto& layer_list = by_layer_alloc[l];
     if (layer_list.empty())
       continue;
-    std::sort(layer_list.begin(), layer_list.end());
+    if (has_packed) {
+      const auto& smap =
+          !store->head_slot.empty() ? store->head_slot : store->tail_slot;
+      if (!smap.empty())
+        std::sort(layer_list.begin(), layer_list.end(),
+                  [&](const auto& a, const auto& b) {
+                    return smap[size_t{l} * store->n_expert + a.first] <
+                           smap[size_t{l} * store->n_expert + b.first];
+                  });
+      else
+        std::sort(layer_list.begin(), layer_list.end());
+    } else {
+      std::sort(layer_list.begin(), layer_list.end());
+    }
     const auto& src = store->source[l];
     const uint32_t n_pieces = store->n_pieces;
     const std::array<uint32_t, kMaxPieces> order = piece_order(store, l);
     std::array<uint64_t, kMaxPieces> within{};
     for (uint32_t p = 1; p < n_pieces; ++p)
       within[p] = within[p - 1] + src[p - 1].bytes;
-    for (uint32_t pi = 0; pi < n_pieces; ++pi) {
-      const uint32_t p = order[pi];
-      for (const auto& [e, slot_id] : layer_list) {
-        append_projection(store, l, p, e,
-                          store->slots[slot_id].data + within[p], tasks,
-                          kReadBytes);
-        bytes += src[p].bytes;
+    if (has_packed) {
+      for (const auto& [e, slot_id] : layer_list)
+        for (uint32_t p = 0; p < n_pieces; ++p) {
+          append_projection(store, l, p, e,
+                            store->slots[slot_id].data + within[p], tasks,
+                            kReadBytes, true);
+          bytes += src[p].bytes;
+        }
+    } else {
+      for (uint32_t pi = 0; pi < n_pieces; ++pi) {
+        const uint32_t p = order[pi];
+        for (const auto& [e, slot_id] : layer_list) {
+          append_projection(store, l, p, e,
+                            store->slots[slot_id].data + within[p], tasks,
+                            kReadBytes, true);
+          bytes += src[p].bytes;
+        }
       }
     }
   }
 
-  const bool ok =
-      tasks.empty() || store->readers->RunPhase(0, tasks, nullptr, nullptr, {});
+  const bool use_seq =
+      platform::FileValid(store->head_file) && !store->head_slot.empty();
+  const bool ok = tasks.empty() || store->readers->RunPhase(
+                                       0, tasks, nullptr, nullptr, {}, use_seq);
   const auto t_read = std::chrono::steady_clock::now();
 
   if (ok) {
@@ -1567,18 +1686,44 @@ void append_reads(platform::PlatformFile file, platform::PlatformFile direct,
  * together. */
 void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
                        uint32_t e, uint8_t* dst, std::vector<ReadTask>& tasks,
-                       uint64_t unit) {
+                       uint64_t unit, bool bulk) {
   const Source& src = store->source[layer][p];
   const uint64_t offset = src.offset + (uint64_t)e * src.bytes;
-  const TailSource& t = store->tail[layer][p];
-  if (!platform::FileValid(store->tail_file) || !t.stride) {
+  const bool has_tail =
+      platform::FileValid(store->tail_file) && store->tail[layer][p].stride;
+  if (!has_tail) {
     append_reads(src.file, src.direct, offset, src.bytes, dst, tasks, unit);
     return;
   }
-  append_reads(src.file, src.direct, offset, t.cut, dst, tasks, unit);
+  const TailSource& t = store->tail[layer][p];
+  const uint32_t t_slot =
+      store->tail_slot.empty()
+          ? e
+          : store->tail_slot[size_t{layer} * store->n_expert + e];
+  const bool has_head = platform::FileValid(store->head_file) &&
+                        store->head[layer][p].stride &&
+                        t.start <= store->head[layer][p].end;
+  if (has_head) {
+    const TailSource& h = store->head[layer][p];
+    const uint32_t h_slot =
+        store->head_slot.empty()
+            ? e
+            : store->head_slot[size_t{layer} * store->n_expert + e];
+    /* When heads and tails overlap ([t.start..h.end]), decode uses the larger
+     * head share (h.end) and bulk prefill/seed shifts the overlap band to the
+     * tails drive (t.start) to match sustained sequential speeds. */
+    const uint64_t cut = bulk ? t.start : h.end;
+    append_reads(store->head_file, store->head_direct,
+                 h.first + (uint64_t)h_slot * h.stride, cut, dst, tasks, unit);
+    append_reads(store->tail_file, store->tail_direct,
+                 t.first + (uint64_t)t_slot * t.stride + (cut - t.start),
+                 src.bytes - cut, dst + cut, tasks, unit);
+    return;
+  }
+  append_reads(src.file, src.direct, offset, t.start, dst, tasks, unit);
   append_reads(store->tail_file, store->tail_direct,
-               t.first + (uint64_t)e * t.stride, src.bytes - t.cut, dst + t.cut,
-               tasks, unit);
+               t.first + (uint64_t)t_slot * t.stride, src.bytes - t.start,
+               dst + t.start, tasks, unit);
 }
 
 /* Demand read tasks. Experts with a stage row (`row_of`, assigned in
@@ -1599,13 +1744,36 @@ std::vector<ReadTask> build_read_tasks(const Store::Impl* store, uint32_t layer,
     if (row_of[e] != kNoSlot || base_of[e])
       for (uint32_t p = 0; p < n_pieces; ++p)
         phase_bytes += src[p].bytes;
-  const uint64_t unit =
-      phase_bytes <= kBurstBytes ? kBurstReadBytes : kReadBytes;
+  const bool bulk = phase_bytes > kBurstBytes;
+  const uint64_t unit = bulk ? kReadBytes : kBurstReadBytes;
   const std::array<uint32_t, kMaxPieces> order = piece_order(store, layer);
   std::array<uint64_t, kMaxPieces> within{};  // piece offsets in a slot
   for (uint32_t p = 1; p < n_pieces; ++p)
     within[p] = within[p - 1] + src[p - 1].bytes;
   std::vector<ReadTask> tasks;
+  if (bulk && (platform::FileValid(store->head_file) ||
+               platform::FileValid(store->tail_file))) {
+    std::vector<uint32_t> missing_e;
+    for (uint32_t e = 0; e < n_expert; ++e)
+      if (row_of[e] != kNoSlot || base_of[e])
+        missing_e.push_back(e);
+    const auto& smap =
+        !store->head_slot.empty() ? store->head_slot : store->tail_slot;
+    if (!smap.empty())
+      std::sort(missing_e.begin(), missing_e.end(),
+                [&](uint32_t a, uint32_t b) {
+                  return smap[size_t{layer} * n_expert + a] <
+                         smap[size_t{layer} * n_expert + b];
+                });
+    for (uint32_t e : missing_e)
+      for (uint32_t p = 0; p < n_pieces; ++p) {
+        uint8_t* dst = base_of[e] ? base_of[e] + within[p]
+                                  : store->stage[0][p] +
+                                        (uint64_t)row_of[e] * src[p].bytes;
+        append_projection(store, layer, p, e, dst, tasks, unit, true);
+      }
+    return tasks;
+  }
   for (uint32_t i = 0; i < n_pieces; ++i) {
     const uint32_t p = order[i];
     for (uint32_t e = 0; e < n_expert;) {
@@ -2260,8 +2428,11 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
         }
       }
     }
+    const bool use_seq = demand_bytes > kBurstBytes &&
+                         platform::FileValid(store->head_file) &&
+                         !store->head_slot.empty();
     if (!store->readers->RunPhase(next_window, tasks, overlap, overlap_context,
-                                  info) ||
+                                  info, use_seq) ||
         (adopted && adopted->coordinated && adopted->failed.load())) {
       gufo::server::Logger::LogFormatted(
           gufo::server::LogLevel::kError, tag,

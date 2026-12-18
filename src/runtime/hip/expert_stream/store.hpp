@@ -176,6 +176,10 @@ public:
    * NOCOW (`chattr +C`) directory: direct reads of copy-on-write files are
    * not direct. */
   bool AttachTails(const char* path);
+  /* Replaces the GGUF head reads with a hole-free packed heads file (v2 format,
+   * normally on the model's drive, optionally ranked hottest-first). Call
+   * before Fit alongside AttachTails. */
+  bool AttachHeads(const char* path);
 
   /* Sizes the cache to the host's grant and fills it: the cache and its
    * prefetch stage take at most grant_bytes. Allocates the stage (bought on
