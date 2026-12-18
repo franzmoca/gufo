@@ -116,8 +116,10 @@ struct PrefetchJob {
   bool coordinated = false;
   uint32_t limit = 0;
   std::vector<uint32_t> expert_of;  // expert per task
+  std::vector<uint8_t> slot_of;     // compact index in `experts` per task
   std::vector<uint8_t> landed;      // per task
   std::vector<uint8_t> needed;      // per expert, once settled
+  std::atomic<uint64_t> abandoned_mask{0};
   bool settled = false;
 };
 
@@ -464,6 +466,11 @@ private:
       job.needed = *needed;
     else
       job.needed.assign(job.task_count.size(), 0);
+    uint64_t mask = 0;
+    for (size_t s = 0; s < job.experts.size() && s < 64; ++s)
+      if (!job.needed[job.experts[s]])
+        mask |= uint64_t{1} << s;
+    job.abandoned_mask.store(mask, std::memory_order_release);
     job.taken = pf_next_;
     for (size_t i = 0; i < job.taken; ++i) {
       const bool need = job.needed[job.expert_of[i]];
@@ -515,7 +522,9 @@ private:
         thread.join();
   }
 
-  bool RunTask(const ReadTask& task, uint32_t index) {
+  bool RunTask(const ReadTask& task, uint32_t index,
+               const std::atomic<uint64_t>* skip_mask = nullptr,
+               uint64_t skip_bit = 0) {
     const uintptr_t raw = reinterpret_cast<uintptr_t>(buffers_[index]);
     auto* buffer = reinterpret_cast<uint8_t*>((raw + kDirectAlign - 1) /
                                               kDirectAlign * kDirectAlign);
@@ -534,6 +543,8 @@ private:
       return false;
     }
     DriveEnd(drive, task.bytes);
+    if (skip_mask && (skip_mask->load(std::memory_order_acquire) & skip_bit))
+      return true;
     {
       // Device work of this thread's own: a remap barrier elsewhere waits
       // for it and holds the next upload back (RemapBarrier).
@@ -594,7 +605,14 @@ private:
             break;
           }
         }
-        const bool ok = device_ok && RunTask(*task, index);
+        const std::atomic<uint64_t>* skip_mask = nullptr;
+        uint64_t skip_bit = 0;
+        if (coordinated && coordinated_task < coordinated->slot_of.size() &&
+            coordinated->slot_of[coordinated_task] < 64) {
+          skip_mask = &coordinated->abandoned_mask;
+          skip_bit = uint64_t{1} << coordinated->slot_of[coordinated_task];
+        }
+        const bool ok = device_ok && RunTask(*task, index, skip_mask, skip_bit);
         std::lock_guard lock(mutex_);
         if (demand) {
           // Adopted prefetch tails carry job pointers but belong to the

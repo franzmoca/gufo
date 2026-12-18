@@ -1757,7 +1757,10 @@ std::shared_ptr<PrefetchJob> build_coordinated_job(
                         kBurstReadBytes);
     job->task_count[e] =
         static_cast<uint32_t>(job->tasks.size()) - job->task_begin[e];
+    const uint8_t slot_idx =
+        static_cast<uint8_t>(std::min<size_t>(job->experts.size(), 255));
     job->expert_of.resize(job->tasks.size(), e);
+    job->slot_of.resize(job->tasks.size(), slot_idx);
     job->experts.push_back(e);
   }
   job->landed.assign(job->tasks.size(), 0);
