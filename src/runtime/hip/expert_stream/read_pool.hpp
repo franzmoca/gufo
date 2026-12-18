@@ -290,6 +290,18 @@ public:
       demand_ = &tasks;
       demand_next_ = 0;
       demand_done_ = 0;
+      demand_inflight_ = {};
+      demand_dual_ = false;
+      if (platform::FileValid(dispatch_tail_) && tasks.size() > 1) {
+        demand_queue_[0].clear();
+        demand_queue_[1].clear();
+        for (size_t i = 0; i < tasks.size(); ++i)
+          demand_queue_[tasks[i].file == dispatch_tail_].push_back(i);
+        if (!demand_queue_[0].empty() && !demand_queue_[1].empty()) {
+          demand_head_ = {0, 0};
+          demand_dual_ = true;
+        }
+      }
       phase_failed_.store(false);
       ++wake_;
     }
@@ -305,6 +317,7 @@ public:
                           std::chrono::steady_clock::now() - wait_start)
                           .count();
       demand_ = nullptr;
+      demand_dual_ = false;
       /* After the phase: a job submitted mid-phase runs next; otherwise the
        * parked next-window job resumes. Both target `next`; anything else
        * was overtaken by events and is not queued in the first place. */
@@ -436,6 +449,10 @@ public:
     uint64_t bytes = 0, reads = 0, busy_ns = 0, depth_ns = 0;
   };
   void SetTailFile(platform::PlatformFile file) {
+    {
+      std::lock_guard lock(mutex_);
+      dispatch_tail_ = file;
+    }
     std::lock_guard lock(drive_mutex_);
     tail_file_ = file;
   }
@@ -579,6 +596,7 @@ private:
       for (;;) {
         const ReadTask* task = nullptr;
         bool demand = false;
+        int demand_drive = -1;
         std::shared_ptr<PrefetchJob> coordinated;
         size_t coordinated_task = 0;
         {
@@ -586,7 +604,20 @@ private:
           if (stopping_)
             return;
           if (demand_ && demand_next_ < demand_->size()) {
-            task = &(*demand_)[demand_next_++];
+            if (demand_dual_) {
+              const bool has0 = demand_head_[0] < demand_queue_[0].size();
+              const bool has1 = demand_head_[1] < demand_queue_[1].size();
+              const int d = (has0 && (!has1 || demand_inflight_[0] <=
+                                                   demand_inflight_[1]))
+                                ? 0
+                                : 1;
+              task = &(*demand_)[demand_queue_[d][demand_head_[d]++]];
+              ++demand_inflight_[d];
+              demand_drive = d;
+            } else {
+              task = &(*demand_)[demand_next_];
+            }
+            ++demand_next_;
             demand = true;
           } else if (pf_run_ && pf_->coordinated &&
                      pf_next_ < pf_->tasks.size() &&
@@ -624,6 +655,8 @@ private:
           // phase, so their failure ends the evaluation like a demand read.
           if (!ok)
             phase_failed_.store(true);
+          if (demand_drive >= 0)
+            --demand_inflight_[demand_drive];
           ++demand_done_;
           if (PhaseDone())
             done_.notify_one();
@@ -652,6 +685,11 @@ private:
   const std::vector<ReadTask>* demand_ = nullptr;
   size_t demand_next_ = 0;
   size_t demand_done_ = 0;  // the phase's tasks finished
+  platform::PlatformFile dispatch_tail_ = platform::kInvalidFile;
+  std::array<std::vector<size_t>, 2> demand_queue_;
+  std::array<size_t, 2> demand_head_{};
+  std::array<uint32_t, 2> demand_inflight_{};
+  bool demand_dual_ = false;
   std::atomic<bool> phase_failed_{false};
   std::shared_ptr<PrefetchJob> pf_, pending_, parked_;
   bool pf_run_ = false, pf_stop_ = false, resolving_ = false;
