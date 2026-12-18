@@ -155,8 +155,7 @@ public:
     seq_readers_[1] = platform::AsyncReader::Create(64);
     if (seq_readers_[0] && seq_readers_[1]) {
       const size_t arena_bytes =
-          size_t{kReadWorkers / 2} * (kReadBytes + 2 * kDirectAlign) +
-          kDirectAlign;
+          size_t{kSeqSlots} * (kReadBytes + 2 * kDirectAlign) + kDirectAlign;
       seq_arena_[0].resize(arena_bytes);
       seq_arena_[1].resize(arena_bytes);
     }
@@ -284,12 +283,12 @@ public:
         std::thread t0, t1;
         if (!by_drive[0].empty())
           t0 = std::thread([&] {
-            if (!RunSequentialDrive(0, by_drive[0], 0, kHalf))
+            if (!RunSequentialDrive(0, by_drive[0], 0, kSeqSlots))
               seq_ok.store(false);
           });
         if (!by_drive[1].empty())
           t1 = std::thread([&] {
-            if (!RunSequentialDrive(1, by_drive[1], kHalf, kHalf))
+            if (!RunSequentialDrive(1, by_drive[1], kHalf, kSeqSlots))
               seq_ok.store(false);
           });
         const bool overlap_ok = !overlap || overlap(overlap_context, &info);
@@ -586,15 +585,14 @@ private:
    * reads in strict ascending LBA order at up to `buf_count` in flight so NVMe
    * sequential prefetchers stay engaged, staging into a dedicated plain host
    * arena (io_uring O_DIRECT into hipHostMalloc buffers can return stale bytes
-   * on ROCm/gfx1151) and uploading onto the pool's streams. Bridges only tiny
+   * on ROCm/gfx1151). Completed reads are handed off to a dedicated copy thread
+   * that batches hipMemcpyAsync + hipEventSynchronize onto `streams_[buf_base]`
+   * so the io_uring submitter never stalls on HIP uploads. Bridges only tiny
    * gaps (<= 1 MiB, such as the ~300 KiB bulk overlap band in packed v2 heads)
    * with discard reads so the NVMe prefetcher stays engaged without scanning
    * across ~9-10 MiB cached experts. */
   bool RunSequentialDrive(int drive, const std::vector<const ReadTask*>& list,
                           uint32_t buf_base, uint32_t buf_count) {
-    if (hipSetDevice(device_) != hipSuccess)
-      return false;
-    const mem::DeviceWorkScope device_work;
     platform::AsyncReader* reader = seq_readers_[drive].get();
     const size_t slot_stride = kReadBytes + 2 * kDirectAlign;
     const size_t need_arena = size_t{buf_count} * slot_stride + kDirectAlign;
@@ -608,7 +606,6 @@ private:
       uint64_t need = 0;
       uint64_t req_len = 0;
       bool discard = false;
-      bool has_event = false;
     };
     std::vector<SlotState> slots(buf_count);
     std::vector<uint32_t> free_slots;
@@ -622,28 +619,109 @@ private:
           reinterpret_cast<uint8_t*>(arena_base + size_t{s} * slot_stride);
       free_slots.push_back(s);
     }
+
+    std::atomic<bool> ok{true};
+    std::mutex q_mutex;
+    std::condition_variable cv_copy, cv_io;
+    std::vector<uint32_t> copy_queue, returned_slots;
+    copy_queue.reserve(buf_count);
+    returned_slots.reserve(buf_count);
+    bool copy_stop = false;
+
+    std::thread copy_thread([&] {
+      if (hipSetDevice(device_) != hipSuccess) {
+        ok.store(false, std::memory_order_release);
+        cv_io.notify_one();
+        return;
+      }
+      hipStream_t stream = streams_[buf_base];
+      hipEvent_t event = events_[buf_base];
+      std::vector<uint32_t> local_copy;
+      local_copy.reserve(buf_count);
+      for (;;) {
+        local_copy.clear();
+        {
+          std::unique_lock lock(q_mutex);
+          cv_copy.wait(lock, [&] { return !copy_queue.empty() || copy_stop; });
+          if (copy_queue.empty())
+            break;
+          local_copy.swap(copy_queue);
+        }
+        if (ok.load(std::memory_order_acquire)) {
+          const mem::DeviceWorkScope device_work;
+          bool batch_ok = true;
+          bool any_copy = false;
+          for (uint32_t s : local_copy) {
+            const SlotState& st = slots[s];
+            if (!st.discard && st.task && st.task->destination) {
+              if (hipMemcpyAsync(st.task->destination, st.aligned_buf + st.skip,
+                                 st.task->bytes, hipMemcpyHostToDevice,
+                                 stream) != hipSuccess) {
+                batch_ok = false;
+                break;
+              }
+              any_copy = true;
+            }
+          }
+          if (batch_ok && any_copy &&
+              (hipEventRecord(event, stream) != hipSuccess ||
+               hipEventSynchronize(event) != hipSuccess))
+            batch_ok = false;
+          if (!batch_ok) {
+            ok.store(false, std::memory_order_release);
+          } else {
+            for (uint32_t s : local_copy) {
+              const SlotState& st = slots[s];
+              if (!st.discard && st.task && st.task->destination &&
+                  st.task->job_bytes)
+                st.task->job_bytes->fetch_add(st.task->bytes);
+            }
+          }
+        }
+        {
+          std::lock_guard lock(q_mutex);
+          returned_slots.insert(returned_slots.end(), local_copy.begin(),
+                                local_copy.end());
+        }
+        cv_io.notify_one();
+      }
+    });
+
     std::vector<platform::AsyncReadRequest> batch;
     std::vector<platform::AsyncReadCompletion> comps(buf_count);
+    std::vector<uint32_t> ready_copy;
     batch.reserve(buf_count);
+    ready_copy.reserve(buf_count);
 
     size_t idx = 0;
     uint32_t inflight = 0;
     platform::PlatformFile prev_file = platform::kInvalidFile;
     uint64_t prev_end = 0;
     uint64_t local_reads = 0;
-    bool ok = true;
 
-    while ((idx < list.size() || inflight > 0) && ok) {
+    while ((idx < list.size() || inflight > 0) &&
+           ok.load(std::memory_order_acquire)) {
+      {
+        std::unique_lock lock(q_mutex);
+        if (!returned_slots.empty()) {
+          free_slots.insert(free_slots.end(), returned_slots.begin(),
+                            returned_slots.end());
+          returned_slots.clear();
+        } else if (idx < list.size() && free_slots.empty() && inflight == 0) {
+          cv_io.wait(lock, [&] {
+            return !returned_slots.empty() ||
+                   !ok.load(std::memory_order_acquire);
+          });
+          free_slots.insert(free_slots.end(), returned_slots.begin(),
+                            returned_slots.end());
+          returned_slots.clear();
+        }
+      }
+      if (!ok.load(std::memory_order_acquire))
+        break;
       batch.clear();
       while (idx < list.size() && !free_slots.empty() && inflight < buf_count) {
         const uint32_t s = free_slots.back();
-        if (slots[s].has_event) {
-          if (hipEventSynchronize(events_[buf_base + s]) != hipSuccess) {
-            ok = false;
-            break;
-          }
-          slots[s].has_event = false;
-        }
         const ReadTask* t = list[idx];
         const uint64_t aligned_off = t->offset / kDirectAlign * kDirectAlign;
         const uint64_t skip = t->offset - aligned_off;
@@ -679,50 +757,50 @@ private:
         free_slots.pop_back();
         ++inflight;
       }
-      if (!ok)
-        break;
       if (!batch.empty()) {
         if (!reader->Submit(batch.data(),
                             static_cast<uint32_t>(batch.size()))) {
-          ok = false;
+          ok.store(false, std::memory_order_release);
           break;
         }
         DriveBeginBatch(drive, static_cast<uint32_t>(batch.size()));
       }
       if (inflight == 0)
-        break;
+        continue;
       const int got = reader->Wait(comps.data(), buf_count, 1);
       if (got <= 0) {
-        ok = false;
+        ok.store(false, std::memory_order_release);
         break;
       }
       uint64_t batch_bytes = 0;
+      ready_copy.clear();
       for (int i = 0; i < got; ++i) {
         const uint32_t s = static_cast<uint32_t>(comps[i].user_data);
         SlotState& st = slots[s];
         if (comps[i].result < static_cast<int64_t>(st.need)) {
-          ok = false;
+          ok.store(false, std::memory_order_release);
+          free_slots.push_back(s);
         } else {
           batch_bytes += st.req_len;
           ++local_reads;
-          if (!st.discard && st.task && st.task->destination) {
-            if (hipMemcpyAsync(st.task->destination, st.aligned_buf + st.skip,
-                               st.task->bytes, hipMemcpyHostToDevice,
-                               streams_[buf_base + s]) != hipSuccess ||
-                hipEventRecord(events_[buf_base + s], streams_[buf_base + s]) !=
-                    hipSuccess ||
-                hipEventSynchronize(events_[buf_base + s]) != hipSuccess)
-              ok = false;
-            if (st.task->job_bytes)
-              st.task->job_bytes->fetch_add(st.task->bytes);
-          }
+          if (!st.discard && st.task && st.task->destination)
+            ready_copy.push_back(s);
+          else
+            free_slots.push_back(s);
         }
-        free_slots.push_back(s);
         --inflight;
       }
       DriveEndBatch(drive, batch_bytes, static_cast<uint32_t>(got));
+      if (!ready_copy.empty()) {
+        {
+          std::lock_guard lock(q_mutex);
+          copy_queue.insert(copy_queue.end(), ready_copy.begin(),
+                            ready_copy.end());
+        }
+        cv_copy.notify_one();
+      }
     }
-    // Drain any in-flight io_uring reads on error before freeing stack slots.
+    // Drain any in-flight io_uring reads before tearing down copy_thread/slots.
     while (inflight > 0) {
       const int got = reader->Wait(comps.data(), buf_count, 1);
       if (got <= 0)
@@ -730,13 +808,14 @@ private:
       inflight -= static_cast<uint32_t>(got);
       DriveEndBatch(drive, 0, static_cast<uint32_t>(got));
     }
-    for (uint32_t s = 0; s < buf_count; ++s) {
-      if (slots[s].has_event &&
-          hipEventSynchronize(events_[buf_base + s]) != hipSuccess)
-        ok = false;
+    {
+      std::lock_guard lock(q_mutex);
+      copy_stop = true;
     }
+    cv_copy.notify_one();
+    copy_thread.join();
     direct_reads_.fetch_add(local_reads);
-    return ok;
+    return ok.load(std::memory_order_acquire);
   }
 
   void DriveBeginBatch(int drive, uint32_t count) {
@@ -877,6 +956,7 @@ private:
   std::vector<std::thread> threads_;
   std::array<hipStream_t, kReadWorkers> streams_{};
   std::array<hipEvent_t, kReadWorkers> events_{};
+  static constexpr uint32_t kSeqSlots = 32;
   std::array<std::unique_ptr<platform::AsyncReader>, 2> seq_readers_{};
   std::array<std::vector<uint8_t>, 2> seq_arena_{};
   std::mutex mutex_;
