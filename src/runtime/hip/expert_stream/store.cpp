@@ -2376,7 +2376,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
                   n_expert, nullptr);
     return false;
   };
-  if (demands > stage_rows)
+  if (demands > stage_rows || store->stripes_complete)
     for (uint32_t e = 0; e < store->n_expert; ++e)
       if (demand[e] && admit[e])
         (void)take(e, true);
