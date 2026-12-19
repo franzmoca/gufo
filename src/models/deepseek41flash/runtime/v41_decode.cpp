@@ -1058,8 +1058,8 @@ bool gemv_type(uint32_t type) {
  * (ds41_v41_dense_f16). */
 bool dense_f16(uint32_t type, uint32_t rows, uint32_t k, uint32_t n,
                bool half_block = false) {
-  return n > 8 && gemv_type(type) &&
-         rows % (half_block ? 128 : 256) == 0 && k % 256 == 0;
+  return n > 8 && gemv_type(type) && rows % (half_block ? 128 : 256) == 0 &&
+         k % 256 == 0;
 }
 
 /* Whether out1 = W1 x and out2 = W2 x fit one ds41_v41_dense_f16_pair launch.
