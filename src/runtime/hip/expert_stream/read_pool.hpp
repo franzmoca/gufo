@@ -119,6 +119,7 @@ struct PrefetchJob {
    * wherever their reads are, and the others' queued tasks never run. The
    * pool's mutex guards the fields below. */
   bool coordinated = false;
+  bool into_slots = false;  // row_of indexes reserved slots in this half
   uint32_t limit = 0;
   std::vector<uint32_t> expert_of;  // expert per task
   std::vector<uint8_t> landed;      // per task
@@ -416,8 +417,12 @@ public:
     // Dropped reads may still write rows of the job's half.
     if (abandoned_[window_half(job->window)])
       return false;
-    if (pf_run_ && pf_->coordinated)
+    if (pf_run_ && pf_->coordinated) {
       Settle(nullptr);
+      // The replaced job can still be writing this very half.
+      if (abandoned_[window_half(job->window)])
+        return false;
+    }
     if (job->coordinated && !pf_run_) {
       const size_t wake = std::min<size_t>(job->limit, job->tasks.size());
       pf_ = std::move(job);

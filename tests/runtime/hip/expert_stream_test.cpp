@@ -33,7 +33,8 @@ using gufo::expert_stream::Ranked;
 using gufo::expert_stream::Store;
 
 uint8_t Byte(uint32_t layer, uint32_t piece, uint32_t expert, uint64_t index) {
-  return static_cast<uint8_t>(layer * 13 + piece * 31 + expert * 7 + index * 3);
+  return static_cast<uint8_t>(layer * 13 + piece * 31 + expert * 7 + index * 3 +
+                              index / 4096);
 }
 
 /* `layers` layers of `experts` experts, each with pieces of `sizes[layer]`
@@ -978,6 +979,122 @@ void DecodePrefetch(int32_t* routes) {
   (void)hipEventDestroy(done);
 }
 
+// Split each 8192-byte projection across two v2 files. Each expert record
+// contains the drive's half of both projections in order.
+bool AttachStripes(const Model& m, Store& store) {
+  for (uint32_t d = 0; d < 2; ++d) {
+    auto path = m.paths[d];
+    path += ".stripe";
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    const auto put = [&](auto value) {
+      out.write(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    out.write("GUFOETL1", 8);
+    put(2u);
+    put(static_cast<uint32_t>(m.layout.layers.size()));
+    put(m.layout.experts);
+    put(d * 500000u);
+    put((d + 1) * 500000u);
+    put(0u);
+    put(2u);
+    for (const auto& file : m.paths)
+      put(static_cast<uint64_t>(std::filesystem::file_size(file)));
+    for (uint32_t l = 0; l < m.layout.layers.size(); ++l) {
+      for (const Piece& piece : m.layout.layers[l]) {
+        put(piece.bytes);
+        put(uint64_t{4096} * d);
+        put(uint64_t{4096} * (d + 1));
+        put(uint64_t{4096});
+        put(piece.offset);
+        put(l % 2);
+      }
+    }
+    for (uint32_t l = 0; l < m.layout.layers.size(); ++l) {
+      put(40960 + uint64_t{8192} * l * m.layout.experts);
+      put(uint64_t{8192});
+    }
+    out.seekp(40960);
+    for (uint32_t l = 0; l < m.layout.layers.size(); ++l)
+      for (uint32_t e = 0; e < m.layout.experts; ++e)
+        for (uint32_t p = 0; p < m.layout.pieces; ++p)
+          for (uint32_t i = 0; i < 4096; ++i)
+            put(Byte(l, p, e, 4096 * d + i));
+    out.close();
+    const bool attached = out && store.AttachStripe(path.string().c_str());
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    if (!attached)
+      return false;
+  }
+  return true;
+}
+
+void StripedDecode(int32_t* routes) {
+  Model m(16, 2, std::vector<std::vector<uint64_t>>(3, {8192, 8192}));
+  Policy policy;
+  policy.prefetch_stage_rows = 4;
+  policy.cache_limit_bytes = 24 * m.Slot(0);
+  // No seed measures a rate here: fix the reads in flight.
+  policy.decode_prefetch_tasks = 24;
+  auto store = Store::Create(m.layout, policy);
+  hipEvent_t done = nullptr;
+  if (!m.ok || !store || !AttachStripes(m, *store) ||
+      !store->Fit(28 * m.Slot(0)) || hipEventCreate(&done) != hipSuccess) {
+    Check(false, "striped decode setup");
+    return;
+  }
+  Runner run{m, *store, routes};
+  const int32_t guess[] = {10, 11};
+  const auto predict = [&](uint32_t layer) {
+    if (hipEventRecord(done, nullptr) != hipSuccess ||
+        !store->Predict(layer, done, guess, 2, false, true))
+      return false;
+    store->PredictFlush();
+    return WaitForPrefetch(*store);
+  };
+  const auto address = [&] {
+    const uint8_t* addr = nullptr;
+    const auto* rows = static_cast<const uint8_t* const*>(run.tables[0]);
+    Check(rows && hipMemcpy(&addr, rows + 11, sizeof(addr),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+          "striped decode address");
+    return addr;
+  };
+  // Only the second prediction is right. Its first use and the next hit
+  // must read the same slot. A wrong guess must still miss.
+  Check(run.Run(0, {8, 9}) && predict(1) && run.Run(1, {11, 12}),
+        "striped decode adoption");
+  const auto first = address();
+  const auto before = store->GetStats();
+  Check(first && before.prefetch_bytes == m.Slot(0) && run.Run(1, {11, 10}) &&
+            address() == first && store->GetStats().hits == before.hits + 1,
+        "striped decode adopts in place");
+  // A failed phase must not publish the predictions, even when both landed.
+  const auto refuse = [](void*, const Overlap*) { return false; };
+  Check(predict(2) && !run.Run(2, {10, 11}, refuse), "striped phase fails");
+  const auto failed = store->GetStats();
+  Check(run.Run(2, {10, 11}) && store->GetStats().hits == failed.hits,
+        "striped failed reads stay uncached");
+  // Replace a prediction without waiting for its reads. The abandoned
+  // tasks must never overwrite the new predictions or an admitted slot.
+  const int32_t wrong[] = {12, 13};
+  for (uint32_t i = 0; i < 12; ++i) {
+    const uint32_t layer = i % 3;
+    const int32_t next[] = {static_cast<int32_t>(i), 15};
+    Check(store->Predict(layer, done, wrong, 2, false, true),
+          "striped initial prediction");
+    store->PredictFlush();
+    Check(store->Predict(layer, done, next, 2, false, true),
+          "striped replacement prediction");
+    store->PredictFlush();
+    Check(run.Run(layer, {next[0], next[1]}), "striped replacement bytes");
+  }
+  Check(store->Release(1) && store->Restore() && run.Run(0, {8, 9}) &&
+            predict(1) && run.Run(1, {10, 11}),
+        "striped decode after release");
+  (void)hipEventDestroy(done);
+}
+
 void InvalidLayouts() {
   Policy policy;
   policy.log_tag = "expert_stream_test";
@@ -1211,6 +1328,7 @@ int main() {
   FailedPrepareCachesNothing(routes);
   PrefetchWindowWraps(routes);
   DecodePrefetch(routes);
+  StripedDecode(routes);
   TeardownSettlesReleasedRanges();
   NewRangeSettlesFirst();
   FailedRegrowthBacksOff(routes);

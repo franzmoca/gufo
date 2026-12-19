@@ -374,6 +374,16 @@ struct Store::Impl {
    * smaller ones (the builds mix 50- to 82-byte block types). */
   std::array<uint64_t, kMaxPieces> stage_stride{};
   bool stage_pairs = false;
+  // Two decode predictions per window. Reserved slots are unoccupied and
+  // off the free lists until adopted. As with the stage, an abandoned read
+  // blocks reuse of its half. The predictor only snapshots the pointers.
+  struct Reserved {
+    uint32_t id = kNoSlot;
+    uint8_t* data = nullptr;
+  };
+  static constexpr size_t kReserved = 2;
+  std::array<std::array<Reserved, kReserved>, 2> reserved{};
+
   /* The only prediction window a concurrent prefetch submission may target:
    * the next prepare call's (window_of). Set by that call before its reads
    * begin. */
@@ -1083,6 +1093,7 @@ struct Store::Impl {
     for (auto& list : spare_slots)
       list.clear();
     borrowed.clear();
+    reserved = {};
     for (uint32_t i = 0; i < slots.size(); ++i)
       if (slots[i].layer == kNoSlot)
         free_slots[slots[i].size_class].push_back(i);
@@ -1956,11 +1967,18 @@ bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
   return true;
 }
 
-/* Prefetch tasks of one expert into a compact stage row: a chunked range
- * per piece, in the file/offset-sorted piece order. */
+/* Prefetch one expert into a reserved cache slot in projection order or
+ * into a compact stage row in file order. */
 void append_expert_tasks(const Store::Impl* store, uint32_t layer, uint32_t row,
                          uint32_t e, std::vector<ReadTask>& tasks,
-                         uint64_t unit = kReadBytes) {
+                         uint64_t unit = kReadBytes, uint8_t* slot = nullptr) {
+  if (slot) {
+    for (uint32_t p = 0; p < store->n_pieces; ++p) {
+      append_projection(store, layer, p, e, slot, tasks, unit);
+      slot += store->source[layer][p].bytes;
+    }
+    return;
+  }
   const std::array<uint32_t, kMaxPieces> order = piece_order(store, layer);
   for (uint32_t i = 0; i < store->n_pieces; ++i) {
     const uint32_t p = order[i];
@@ -2030,8 +2048,7 @@ std::shared_ptr<PrefetchJob> build_prefetch_job(
  * reads start in that order. Small tasks let a prepare cancel most of a
  * wrong one. */
 std::shared_ptr<PrefetchJob> build_coordinated_job(
-    const Store::Impl* store, uint64_t window,
-    const std::vector<uint32_t>& ranked) {
+    Store::Impl* store, uint64_t window, const std::vector<uint32_t>& ranked) {
   if (!store->stage_pairs || ranked.empty())
     return nullptr;
   auto job = std::make_shared<PrefetchJob>();
@@ -2044,13 +2061,24 @@ std::shared_ptr<PrefetchJob> build_coordinated_job(
   job->row_of.assign(store->n_expert, 0);
   const uint32_t half = store->policy.prefetch_stage_rows / 2;
   const uint32_t base = window_half(window) * half;
+  std::array<uint8_t*, Store::Impl::kReserved> slots{};
+  if (store->stripes_complete && ranked.size() <= slots.size()) {
+    std::lock_guard lock(store->pred_mutex);
+    const auto& half_slots = store->reserved[window_half(window)];
+    for (size_t i = 0; i < ranked.size(); ++i)
+      slots[i] = half_slots[i].data;
+    job->into_slots = std::all_of(slots.begin(), slots.begin() + ranked.size(),
+                                  [](auto* p) { return p != nullptr; });
+  }
   for (uint32_t e : ranked) {
-    if (job->experts.size() == half)
+    const auto index = static_cast<uint32_t>(job->experts.size());
+    if (index == half)
       break;
-    job->row_of[e] = base + static_cast<uint32_t>(job->experts.size());
+    job->row_of[e] = job->into_slots ? index : base + index;
     job->task_begin[e] = static_cast<uint32_t>(job->tasks.size());
     append_expert_tasks(store, job->layer, job->row_of[e], e, job->tasks,
-                        kBurstReadBytes);
+                        kBurstReadBytes,
+                        job->into_slots ? slots[index] : nullptr);
     job->task_count[e] =
         static_cast<uint32_t>(job->tasks.size()) - job->task_begin[e];
     job->expert_of.resize(job->tasks.size(), e);
@@ -2485,6 +2513,32 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     }
     direct[e] = store->emergency_rows[emergency_used++];
   }
+  // Reserve destinations before the overlap callback can predict the next
+  // layer. With uniform slots any layer can use them, even after Expect.
+  // Leave small caches and mixed size classes on the compact stage.
+  if (misses && n_tokens <= policy.recent_rows && store->stripes_complete &&
+      store->class_bytes.size() == 1 &&
+      store->slots.size() > n_expert + 2 * Store::Impl::kReserved &&
+      store->slots.size() < store->table_entries &&
+      policy.decode_prefetch_experts &&
+      policy.decode_prefetch_experts <= Store::Impl::kReserved) {
+    std::lock_guard lock(store->pred_mutex);
+    for (uint32_t i = 0; i < policy.decode_prefetch_experts; ++i) {
+      auto& r = store->reserved[window_half(next_window)][i];
+      if (r.id != kNoSlot)
+        continue;
+      const uint32_t id = store->take_spare_or_evict(layer, hits);
+      if (id != kNoSlot)
+        r = {id, store->slots[id].data};
+    }
+  }
+  auto& ready = store->reserved[window_half(own_window)];
+  const auto predicted = [&](uint32_t e) -> Store::Impl::Reserved* {
+    if (!missing[e] || !adopted || !adopted->into_slots ||
+        !adopted->task_count[e])
+      return nullptr;
+    return &ready[adopted->row_of[e]];
+  };
   /* Map every expert of the layer to its weights: the cache slot when
    * resident, the adopted job's compact stage row when it stages one, else
    * the demand stage row or slot the phase's reads fill. The kernels index
@@ -2503,6 +2557,8 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     const uint8_t* base = direct[e]            ? direct[e]
                           : slot_id != kNoSlot ? store->slots[slot_id].data
                                                : nullptr;
+    if (const auto* r = predicted(e))
+      base = r->data;
     const bool covered = adopted && adopted->task_count[e] != 0;
     const uint32_t demand_row = stage_row[e] != kNoSlot ? stage_row[e] : 0;
     const uint32_t job_row = covered ? adopted->row_of[e] : 0;
@@ -2617,6 +2673,19 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   for (uint32_t e = 0; e < n_expert; ++e) {
     if (!missing[e] || placed[e])
       continue;
+    if (auto* r = predicted(e)) {
+      if (!admit[e])
+        continue;
+      // Only publish once all adopted reads have succeeded. A failed
+      // phase or wrong prediction leaves its slot reserved for reuse.
+      Slot& slot = store->slots[r->id];
+      slot.layer = layer;
+      slot.expert = e;
+      store->entry(layer, e).slot = r->id;
+      std::lock_guard lock(store->pred_mutex);
+      *r = {};
+      continue;
+    }
     // Fill unused capacity during a scan. Once full, only promoted prefill
     // experts may displace the existing working set.
     const uint32_t slot_id = store->acquire(layer, admit[e], hits);
@@ -2943,6 +3012,11 @@ void Store::Log() const {
 
 bool Store::Fit(uint64_t grant_bytes) {
   Impl* store = impl_.get();
+  if (store->granted && store->stripes_complete) {
+    // A refit can unmap slots that a prediction is still writing.
+    PredictFlush();
+    store->readers->Cancel();
+  }
   /* The prefetch stage is bought on the first prompt anyway; buying it now
    * takes it from the grant instead of from under the cache. */
   uint64_t stage_bytes = 0;

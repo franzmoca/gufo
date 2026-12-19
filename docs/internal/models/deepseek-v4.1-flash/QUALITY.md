@@ -75,6 +75,13 @@ Measured on ISTA-DASLab's `IQ1_M` build during development.
 
 ## Exactness
 
+- **Three-drive streaming, December 19, 2026.** On `UD-Q4_K_XL` 1214,
+  the [striped prefetch run](BENCHMARKS.md#three-drive-ud-q4_k_xl) matched
+  `d6b1d7f6b` on all 12 greedy replies and the warmup, with DSpark active.
+  The GPU `expert_stream_test` checks both projections against synthetic
+  source bytes, verifies the same slot on the next hit and exercises wrong
+  and replaced predictions, failed phases and cache release.
+
 - **DSpark and prompt lookup.** The target evaluates the anchor and the drafts
   in one batch with single-token arithmetic per row, and the request's sampler
   draws every row, so drafts never change the output. `--spec-check` keeps

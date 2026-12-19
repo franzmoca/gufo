@@ -308,6 +308,35 @@ caps it.
 
 ![Memory occupation](artifacts/charts/memory.svg)
 
+## Three-drive UD-Q4_K_XL
+
+December 19, 2026 on Strix Halo 128 GiB, ROCm 10.1.0, release build,
+DeepSeek-V4.1-Flash-1214 with the Lucebox Q2_K/Q4_K DSpark draft.
+One HTTP session, context 32,768, greedy, thinking off, seed 7. Both builds
+used the same histogram and ranked 47/39/14 stripes on a Samsung 990 PRO,
+KIOXIA and USB4 Micron 2400.
+
+After a 150-token warmup, 12 short chats generated 256 tokens each.
+[Prefetch into cache slots](EXPERIMENTS.md#streaming) improved aggregate
+decode by 2.0% in one pair. Nine replies decoded faster. Bash, story and
+JSON took 3.6%, 0.8% and 1.6% longer to decode. The automatic cache grant
+varied slightly. [All replies matched](QUALITY.md#exactness).
+
+| Build | Expert cache | Mean prompt | Decode | Prompt + decode |
+| --- | ---: | ---: | ---: | ---: |
+| `d6b1d7f6b` | 102.62 GiB | 2,062 ms | 18.57 tok/s | 190.13 s |
+| Direct prefetch | 102.36 GiB | 2,038 ms | 18.94 tok/s | 186.67 s |
+
+A separate cold pp2048/tg128 check capped the cache at 101 GiB
+(5,768 experts) on fresh servers. The same documentation prompt gave
+identical replies in all four runs. Prefill was slower in both pairs, and
+the decode difference changed sign. This check gives no clear speedup.
+
+| Run order | Baseline prefill | Direct prefill | Baseline decode | Direct decode |
+| --- | ---: | ---: | ---: | ---: |
+| Direct first | 8.572 s | 9.050 s | 14.80 tok/s | 14.61 tok/s |
+| Baseline first | 8.970 s | 9.044 s | 15.09 tok/s | 15.64 tok/s |
+
 ## Gorgon Halo (`gfx1151`, Radeon 8065S)
 
 These tables come from a Gorgon Halo host: Ryzen AI Max+ PRO 495, Radeon
