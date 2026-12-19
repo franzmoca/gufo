@@ -51,6 +51,8 @@ constexpr uint64_t kBurstReadBytes = 512ull << 10;
 constexpr uint64_t kBurstBytes = 128ull << 20;
 constexpr uint64_t kDirectAlign = 4096;
 constexpr uint32_t kReadWorkers = 32;
+constexpr uint32_t kMaxDrives = 8;
+static_assert(kMaxDrives <= kReadWorkers);
 
 constexpr uint32_t kNoLayer = std::numeric_limits<uint32_t>::max();
 
@@ -81,6 +83,7 @@ struct ReadTask {
   uint64_t offset;
   uint64_t bytes;
   uint8_t* destination;
+  uint8_t drive = 0;
   /* Prefetch bookkeeping of the owning job; null for demand reads. */
   std::atomic<uint64_t>* job_bytes = nullptr;
   std::atomic<bool>* job_failed = nullptr;
@@ -200,14 +203,8 @@ public:
       Stop();
       throw;
     }
-    seq_readers_[0] = platform::AsyncReader::Create(64);
-    seq_readers_[1] = platform::AsyncReader::Create(64);
-    if (seq_readers_[0] && seq_readers_[1]) {
-      const size_t arena_bytes =
-          size_t{kSeqSlots} * (kReadBytes + 2 * kDirectAlign) + kDirectAlign;
-      seq_arena_[0].resize(arena_bytes);
-      seq_arena_[1].resize(arena_bytes);
-    }
+    drive_weight_.fill(1.0f);
+    drive_seq_slots_.fill(kSeqSlots);
   }
   ~ReadPool() {
     Stop();
@@ -294,12 +291,18 @@ public:
      * prompt 5% against 16 workers (now level). It ends once its tasks
      * finished and no prefetch task is in flight: a worker busy with one
      * joins the phase when that task ends. */
-    if (sequential && !tasks.empty() && seq_readers_[0] && seq_readers_[1]) {
+    if (sequential && !tasks.empty()) {
       bool use_seq = false;
-      platform::PlatformFile tail_fd = platform::kInvalidFile;
+      uint32_t n_drives = 1;
+      std::array<uint32_t, kMaxDrives> seq_slots{};
       {
         std::lock_guard lock(mutex_);
-        if (pf_inflight_ == 0 && adopted_inflight_ == 0 &&
+        n_drives = n_drives_;
+        seq_slots = drive_seq_slots_;
+        bool readers_ready = n_drives > 0;
+        for (uint32_t d = 0; d < n_drives && readers_ready; ++d)
+          readers_ready = seq_readers_[d] != nullptr && !seq_arena_[d].empty();
+        if (readers_ready && pf_inflight_ == 0 && adopted_inflight_ == 0 &&
             coordinated_inflight_ == 0 && !pf_run_) {
           use_seq = std::all_of(
               tasks.begin(), tasks.end(),
@@ -309,14 +312,13 @@ public:
             demand_next_ = tasks.size();
             demand_done_ = 0;
             phase_failed_.store(false);
-            tail_fd = dispatch_tail_;
           }
         }
       }
       if (use_seq) {
-        std::array<std::vector<const ReadTask*>, 2> by_drive;
+        std::array<std::vector<const ReadTask*>, kMaxDrives> by_drive;
         for (const ReadTask& t : tasks) {
-          const int d = platform::FileValid(tail_fd) && t.file == tail_fd;
+          const uint32_t d = t.drive < n_drives ? t.drive : 0;
           by_drive[d].push_back(&t);
         }
         const auto by_lba = [](const ReadTask* a, const ReadTask* b) {
@@ -324,28 +326,23 @@ public:
                      ? std::less<platform::PlatformFile>()(a->direct, b->direct)
                      : a->offset < b->offset;
         };
-        for (auto& v : by_drive)
-          if (!std::is_sorted(v.begin(), v.end(), by_lba))
-            std::sort(v.begin(), v.end(), by_lba);
-        constexpr uint32_t kHalf = kReadWorkers / 2;
+        for (uint32_t d = 0; d < n_drives; ++d)
+          if (!std::is_sorted(by_drive[d].begin(), by_drive[d].end(), by_lba))
+            std::sort(by_drive[d].begin(), by_drive[d].end(), by_lba);
         std::atomic<bool> seq_ok{true};
-        std::thread t0, t1;
-        if (!by_drive[0].empty())
-          t0 = std::thread([&] {
-            if (!RunSequentialDrive(0, by_drive[0], 0, kSeqSlots))
-              seq_ok.store(false);
-          });
-        if (!by_drive[1].empty())
-          t1 = std::thread([&] {
-            if (!RunSequentialDrive(1, by_drive[1], kHalf, kSeqSlots))
-              seq_ok.store(false);
-          });
+        std::array<std::thread, kMaxDrives> drive_threads;
+        for (uint32_t d = 0; d < n_drives; ++d) {
+          if (!by_drive[d].empty())
+            drive_threads[d] = std::thread([&, d] {
+              if (!RunSequentialDrive(d, by_drive[d], d, seq_slots[d]))
+                seq_ok.store(false);
+            });
+        }
         const bool overlap_ok = !overlap || overlap(overlap_context, &info);
         const auto wait_start = std::chrono::steady_clock::now();
-        if (t0.joinable())
-          t0.join();
-        if (t1.joinable())
-          t1.join();
+        for (uint32_t d = 0; d < n_drives; ++d)
+          if (drive_threads[d].joinable())
+            drive_threads[d].join();
         last_wait_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - wait_start)
                             .count();
@@ -382,15 +379,20 @@ public:
       demand_next_ = 0;
       demand_done_ = 0;
       demand_inflight_ = {};
-      demand_dual_ = false;
-      if (platform::FileValid(dispatch_tail_) && tasks.size() > 1) {
-        demand_queue_[0].clear();
-        demand_queue_[1].clear();
-        for (size_t i = 0; i < tasks.size(); ++i)
-          demand_queue_[tasks[i].file == dispatch_tail_].push_back(i);
-        if (!demand_queue_[0].empty() && !demand_queue_[1].empty()) {
-          demand_head_ = {0, 0};
-          demand_dual_ = true;
+      demand_multi_ = false;
+      if (n_drives_ > 1 && tasks.size() > 1) {
+        for (uint32_t d = 0; d < n_drives_; ++d)
+          demand_queue_[d].clear();
+        for (size_t i = 0; i < tasks.size(); ++i) {
+          const uint32_t d = tasks[i].drive < n_drives_ ? tasks[i].drive : 0;
+          demand_queue_[d].push_back(i);
+        }
+        uint32_t active = 0;
+        for (uint32_t d = 0; d < n_drives_; ++d)
+          active += !demand_queue_[d].empty() ? 1u : 0u;
+        if (active > 1) {
+          demand_head_ = {};
+          demand_multi_ = true;
         }
       }
       phase_failed_.store(false);
@@ -408,7 +410,7 @@ public:
                           std::chrono::steady_clock::now() - wait_start)
                           .count();
       demand_ = nullptr;
-      demand_dual_ = false;
+      demand_multi_ = false;
       /* After the phase: a job submitted mid-phase runs next; otherwise the
        * parked next-window job resumes. Both target `next`; anything else
        * was overtaken by events and is not queued in the first place. */
@@ -533,25 +535,57 @@ public:
    * them into its statistics from its own thread. */
   uint64_t TakeOrphaned() { return orphaned_.exchange(0); }
 
-  /* Per-drive read accounting: drive 0 holds the model files, drive 1 the
-   * expert-tails file. busy_ns is the time with at least one of the drive's
-   * reads in flight, depth_ns the integral of reads in flight over time. */
+  /* Per-drive read accounting: busy_ns is the time with at least one of the
+   * drive's reads in flight, depth_ns the integral of reads in flight over
+   * time. */
   struct DriveStats {
     uint64_t bytes = 0, reads = 0, busy_ns = 0, depth_ns = 0;
   };
-  void SetTailFile(platform::PlatformFile file) {
+  struct DriveConfig {
+    float weight = 1.0f;
+    uint32_t seq_slots = kSeqSlots;
+  };
+  void ConfigureDrives(const std::vector<DriveConfig>& drives,
+                       bool enable_seq = false) {
+    const uint32_t count = std::clamp<uint32_t>(
+        static_cast<uint32_t>(drives.size()), 1u, kMaxDrives);
     {
       std::lock_guard lock(mutex_);
-      dispatch_tail_ = file;
+      n_drives_ = count;
+      for (uint32_t d = 0; d < count; ++d) {
+        drive_weight_[d] = drives[d].weight > 0.0f ? drives[d].weight : 1.0f;
+        drive_seq_slots_[d] =
+            std::clamp<uint32_t>(drives[d].seq_slots, 4u, kSeqSlots);
+        if (enable_seq) {
+          const uint32_t qd = std::max<uint32_t>(64u, drive_seq_slots_[d] * 2);
+          if (!seq_readers_[d])
+            seq_readers_[d] = platform::AsyncReader::Create(qd);
+          if (seq_readers_[d]) {
+            const size_t arena_bytes =
+                size_t{drive_seq_slots_[d]} * (kReadBytes + 2 * kDirectAlign) +
+                kDirectAlign;
+            if (seq_arena_[d].size() != arena_bytes)
+              seq_arena_[d].resize(arena_bytes);
+          }
+        }
+      }
+      for (uint32_t d = count; d < kMaxDrives; ++d) {
+        seq_readers_[d].reset();
+        seq_arena_[d].clear();
+        seq_arena_[d].shrink_to_fit();
+      }
     }
     std::lock_guard lock(drive_mutex_);
-    tail_file_ = file;
+    stats_n_drives_ = count;
   }
-  std::array<DriveStats, 2> TakeDriveStats() {
+  std::vector<DriveStats> TakeDriveStats() {
     std::lock_guard lock(drive_mutex_);
     AdvanceDrives(std::chrono::steady_clock::now());
-    std::array<DriveStats, 2> out = drive_stats_;
-    drive_stats_ = {};
+    std::vector<DriveStats> out(stats_n_drives_);
+    for (uint32_t d = 0; d < stats_n_drives_; ++d) {
+      out[d] = drive_stats_[d];
+      drive_stats_[d] = {};
+    }
     return out;
   }
 
@@ -892,7 +926,7 @@ private:
     auto* buffer = reinterpret_cast<uint8_t*>((raw + kDirectAlign - 1) /
                                               kDirectAlign * kDirectAlign);
     uint64_t skip = 0;
-    const int drive = DriveBegin(task.file);
+    const uint8_t drive = DriveBegin(task.drive);
     const bool direct =
         read_direct(task.direct, buffer, task.bytes, task.offset, &skip);
     if (direct)
@@ -945,16 +979,25 @@ private:
           if (stopping_)
             return;
           if (demand_ && demand_next_ < demand_->size()) {
-            if (demand_dual_) {
-              const bool has0 = demand_head_[0] < demand_queue_[0].size();
-              const bool has1 = demand_head_[1] < demand_queue_[1].size();
-              const int d = (has0 && (!has1 || demand_inflight_[0] <=
-                                                   demand_inflight_[1]))
-                                ? 0
-                                : 1;
-              task = &(*demand_)[demand_queue_[d][demand_head_[d]++]];
-              ++demand_inflight_[d];
-              demand_drive = d;
+            if (demand_multi_) {
+              uint32_t best = 0;
+              float best_load = std::numeric_limits<float>::infinity();
+              float best_weight = -1.0f;
+              for (uint32_t d = 0; d < n_drives_; ++d) {
+                if (demand_head_[d] >= demand_queue_[d].size())
+                  continue;
+                const float load =
+                    static_cast<float>(demand_inflight_[d]) / drive_weight_[d];
+                if (load < best_load ||
+                    (load == best_load && drive_weight_[d] > best_weight)) {
+                  best = d;
+                  best_load = load;
+                  best_weight = drive_weight_[d];
+                }
+              }
+              task = &(*demand_)[demand_queue_[best][demand_head_[best]++]];
+              ++demand_inflight_[best];
+              demand_drive = static_cast<int>(best);
             } else {
               task = &(*demand_)[demand_next_];
             }
@@ -1022,18 +1065,20 @@ private:
   std::array<hipStream_t, kReadWorkers> streams_{};
   std::array<hipEvent_t, kReadWorkers> events_{};
   static constexpr uint32_t kSeqSlots = 32;
-  std::array<std::unique_ptr<platform::AsyncReader>, 2> seq_readers_{};
-  std::array<std::vector<uint8_t>, 2> seq_arena_{};
+  uint32_t n_drives_ = 1;
+  std::array<float, kMaxDrives> drive_weight_{};
+  std::array<uint32_t, kMaxDrives> drive_seq_slots_{};
+  std::array<std::unique_ptr<platform::AsyncReader>, kMaxDrives> seq_readers_{};
+  std::array<std::vector<uint8_t>, kMaxDrives> seq_arena_{};
   std::mutex mutex_;
   std::condition_variable start_, done_, pf_idle_;
   const std::vector<ReadTask>* demand_ = nullptr;
   size_t demand_next_ = 0;
   size_t demand_done_ = 0;  // the phase's tasks finished
-  platform::PlatformFile dispatch_tail_ = platform::kInvalidFile;
-  std::array<std::vector<size_t>, 2> demand_queue_;
-  std::array<size_t, 2> demand_head_{};
-  std::array<uint32_t, 2> demand_inflight_{};
-  bool demand_dual_ = false;
+  std::array<std::vector<size_t>, kMaxDrives> demand_queue_;
+  std::array<size_t, kMaxDrives> demand_head_{};
+  std::array<uint32_t, kMaxDrives> demand_inflight_{};
+  bool demand_multi_ = false;
   std::atomic<bool> phase_failed_{false};
   std::shared_ptr<PrefetchJob> pf_, pending_, parked_;
   bool pf_run_ = false, pf_stop_ = false, resolving_ = false;
@@ -1049,9 +1094,9 @@ private:
   std::atomic<uint64_t> direct_reads_{0}, buffered_reads_{0};
   std::atomic<uint64_t> orphaned_{0};
   std::mutex drive_mutex_;
-  platform::PlatformFile tail_file_ = platform::kInvalidFile;
-  std::array<DriveStats, 2> drive_stats_{};
-  std::array<uint32_t, 2> drive_inflight_{};
+  uint32_t stats_n_drives_ = 1;
+  std::array<DriveStats, kMaxDrives> drive_stats_{};
+  std::array<uint32_t, kMaxDrives> drive_inflight_{};
   std::chrono::steady_clock::time_point drive_last_ =
       std::chrono::steady_clock::now();
 
@@ -1059,21 +1104,21 @@ private:
     const auto dt = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(now - drive_last_)
             .count());
-    for (size_t d = 0; d < drive_stats_.size(); ++d)
+    for (uint32_t d = 0; d < stats_n_drives_; ++d)
       if (drive_inflight_[d]) {
         drive_stats_[d].busy_ns += dt;
         drive_stats_[d].depth_ns += dt * drive_inflight_[d];
       }
     drive_last_ = now;
   }
-  int DriveBegin(platform::PlatformFile file) {
+  uint8_t DriveBegin(uint8_t drive) {
     std::lock_guard lock(drive_mutex_);
     AdvanceDrives(std::chrono::steady_clock::now());
-    const int drive = platform::FileValid(tail_file_) && file == tail_file_;
-    ++drive_inflight_[drive];
-    return drive;
+    const uint8_t d = drive < stats_n_drives_ ? drive : 0;
+    ++drive_inflight_[d];
+    return d;
   }
-  void DriveEnd(int drive, uint64_t bytes) {
+  void DriveEnd(uint8_t drive, uint64_t bytes) {
     std::lock_guard lock(drive_mutex_);
     AdvanceDrives(std::chrono::steady_clock::now());
     --drive_inflight_[drive];

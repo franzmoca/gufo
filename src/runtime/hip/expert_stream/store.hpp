@@ -180,6 +180,9 @@ public:
    * normally on the model's drive, optionally ranked hottest-first). Call
    * before Fit alongside AttachTails. */
   bool AttachHeads(const char* path);
+  /* Attaches one stripe of an N-drive packed v2 stripe set (covering [0..100%]
+   * of each projection across consecutive stripes). Call before Fit. */
+  bool AttachStripe(const char* path);
 
   /* Sizes the cache to the host's grant and fills it: the cache and its
    * prefetch stage take at most grant_bytes. Allocates the stage (bought on
