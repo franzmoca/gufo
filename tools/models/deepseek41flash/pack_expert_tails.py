@@ -291,6 +291,7 @@ def pack_stripes(
     rank_inc: Path | None,
     require_full_coverage: bool = True,
     verify_samples: int = 0,
+    only: int | None = None,
 ) -> int:
     layers = sorted(spans)
     specs = sorted(stripe_specs, key=lambda x: (x[1], x[2]))
@@ -351,7 +352,11 @@ def pack_stripes(
                     if stripes[i + 1]["table"][l, p][1] > stripes[i]["table"][l, p][2]:
                         raise SystemExit(f"layer {l} proj {p}: byte gap between stripe {i} and {i + 1}")
 
-    for idx, st in enumerate(stripes):
+    if only is not None:
+        if not 0 <= only < len(stripes):
+            raise SystemExit(f"--stripe-only {only}: the set has stripes 0..{len(stripes) - 1}")
+        stripes = [stripes[only]]
+    for idx, st in enumerate(stripes, only or 0):
         print(
             f"v2 stripe {idx} [{st['start_f']:.4f}..{st['end_f']:.4f}]: "
             f"{st['total'] / 2**30:.2f} GiB -> {st['path']}"
@@ -464,6 +469,8 @@ def main() -> int:
                         help="repeatable v2 stripe output path, paired with --weights")
     parser.add_argument("--weights", type=str, default=None,
                         help="comma-separated positive drive weights for --stripe-out (e.g. 40,37,23)")
+    parser.add_argument("--stripe-only", type=int, default=None, metavar="INDEX",
+                        help="check the whole stripe set but write only this stripe; the others must already exist with the same ranking")
     parser.add_argument("--verify", type=int, default=0,
                         help="verify N random (layer, expert, proj) slices byte-for-byte against GGUF shards after packing")
     args = parser.parse_args()
@@ -485,8 +492,10 @@ def main() -> int:
             specs = build_weighted_stripes(args.stripe_out, args.weights)
         return pack_stripes(
             paths, spans, n_expert, specs, args.rank_inc,
-            require_full_coverage=True, verify_samples=args.verify,
+            require_full_coverage=True, verify_samples=args.verify, only=args.stripe_only,
         )
+    if args.stripe_only is not None:
+        parser.error("--stripe-only requires --stripe or --stripe-out")
     if args.out is None:
         parser.error("--out is required unless --stripe or --stripe-out is used")
     if not 0.0 < args.head < 1.0:
