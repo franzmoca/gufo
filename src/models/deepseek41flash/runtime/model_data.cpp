@@ -2217,13 +2217,28 @@ int ds41_engine_open(ds41_engine** out, const ds41_engine_options* opt) {
         *out = nullptr;
         return 1;
       }
-      const std::string tails = std::string(opt->model_path) + ".expert-tails";
       std::error_code exists_error;
-      if (std::filesystem::exists(tails, exists_error))
-        (void)ds41_expert_store_attach_tails(e->expert_store, tails.c_str());
-      const std::string heads = std::string(opt->model_path) + ".expert-heads";
-      if (std::filesystem::exists(heads, exists_error))
-        (void)ds41_expert_store_attach_heads(e->expert_store, heads.c_str());
+      const std::string stripe0 =
+          std::string(opt->model_path) + ".expert-stripe.0";
+      if (std::filesystem::exists(stripe0, exists_error)) {
+        for (uint32_t i = 0; i < 8; ++i) {
+          const std::string stripe = std::string(opt->model_path) +
+                                     ".expert-stripe." + std::to_string(i);
+          if (!std::filesystem::exists(stripe, exists_error))
+            break;
+          (void)ds41_expert_store_attach_stripe(e->expert_store,
+                                                stripe.c_str());
+        }
+      } else {
+        const std::string tails =
+            std::string(opt->model_path) + ".expert-tails";
+        if (std::filesystem::exists(tails, exists_error))
+          (void)ds41_expert_store_attach_tails(e->expert_store, tails.c_str());
+        const std::string heads =
+            std::string(opt->model_path) + ".expert-heads";
+        if (std::filesystem::exists(heads, exists_error))
+          (void)ds41_expert_store_attach_heads(e->expert_store, heads.c_str());
+      }
     }
 
     *out = e;

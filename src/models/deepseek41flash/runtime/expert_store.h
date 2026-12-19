@@ -42,6 +42,8 @@ void ds41_expert_store_destroy(ds41_expert_store* store);
  * leaves reads unchanged. */
 bool ds41_expert_store_attach_tails(ds41_expert_store* store, const char* path);
 bool ds41_expert_store_attach_heads(ds41_expert_store* store, const char* path);
+bool ds41_expert_store_attach_stripe(ds41_expert_store* store,
+                                     const char* path);
 
 /* Whether decode batches' predictions read: once the cache's seed measured
  * the drives' rate, which sizes their reads in flight. */
