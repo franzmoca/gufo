@@ -288,6 +288,11 @@ Exact options not taken:
 
 ## Rejected
 
+- Increasing three-drive demand bursts from 512 KiB to 1 MiB per read
+  (December 19, 2026). Five 128-token `UD-Q4_K_XL` replies after warmup,
+  101 GiB cap. Decode rose from 17.22 to 17.42 tok/s but read wait including
+  warmup went from 29.92 to 29.99 ms/token and mean prompt time rose from
+  1,748 to 1,768 ms. Kept 512 KiB.
 - Predicting the next layer on cache hits for decode batches of at least
   three rows (December 19, 2026). Three-drive `UD-Q4_K_XL`, five 128-token
   greedy replies after warmup, 101 GiB cap. Dropped prefetch rose from

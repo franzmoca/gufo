@@ -76,14 +76,15 @@ Measured on ISTA-DASLab's `IQ1_M` build during development.
 ## Exactness
 
 - **Three-drive streaming, December 19, 2026.** On `UD-Q4_K_XL` 1214,
-  the [striped prefetch run](BENCHMARKS.md#three-drive-ud-q4_k_xl) matched
+  both [striped prefetch builds](BENCHMARKS.md#three-drive-ud-q4_k_xl) matched
   `d6b1d7f6b` on all 12 greedy replies and the warmup, with DSpark active.
   The GPU `expert_stream_test` checks both projections against synthetic
   source bytes, verifies the same slot on the next hit and exercises wrong
   and replaced predictions, failed phases and cache release. Moving queued
   prompt reads to demand also matched `656091f07` on all six replies in
-  each run order and the cold 128-token reply. The test checks that a
-  striped scan reads each expert once across prefetch and demand.
+  each run order, the cold 128-token reply and both runs of five 128-token
+  chats with warmup. The test checks that a striped scan reads each expert
+  once across prefetch and demand.
 
 - **DSpark and prompt lookup.** The target evaluates the anchor and the drafts
   in one batch with single-token arithmetic per row, and the request's sampler

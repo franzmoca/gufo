@@ -312,7 +312,7 @@ caps it.
 
 December 19, 2026 on Strix Halo 128 GiB, ROCm 10.1.0, release build,
 DeepSeek-V4.1-Flash-1214 with the Lucebox Q2_K/Q4_K DSpark draft.
-One HTTP session, context 32,768, greedy, thinking off, seed 7. Both builds
+One HTTP session, context 32,768, greedy, thinking off, seed 7. All builds
 used the same histogram and ranked 47/39/14 stripes on a Samsung 990 PRO,
 KIOXIA and USB4 Micron 2400.
 
@@ -325,9 +325,15 @@ varied slightly. [All replies matched](QUALITY.md#exactness).
 | Build | Expert cache | Mean prompt | Decode | Prompt + decode |
 | --- | ---: | ---: | ---: | ---: |
 | `d6b1d7f6b` | 102.62 GiB | 2,062 ms | 18.57 tok/s | 190.13 s |
-| Direct prefetch | 102.36 GiB | 2,038 ms | 18.94 tok/s | 186.67 s |
+| Direct prefetch (`656091f07`) | 102.36 GiB | 2,038 ms | 18.94 tok/s | 186.67 s |
+| Direct prefetch and unstarted reads on demand (`0dfe97cbd`) | 102.22 GiB | 2,024 ms | 18.89 tok/s | 186.93 s |
 
-A separate cold pp2048/tg128 check capped the cache at 101 GiB
+With both changes, ten chats finished sooner than on `d6b1d7f6b`.
+Bash took 150 ms longer and story took 6 ms longer. The second change
+saved 14 ms per prompt on average, with no clear overall gain over
+direct prefetch alone. Each build ran the sequence once.
+
+A separate cold pp2048/tg128 check of direct prefetch alone capped the cache at 101 GiB
 (5,768 experts) on fresh servers. The same documentation prompt gave
 identical replies in all four runs. Prefill was slower in both pairs, and
 the decode difference changed sign. This check gives no clear speedup.
@@ -351,6 +357,16 @@ documentation, generating eight tokens per request. The story prompt took
 On a separate cold pp2048/tg128 pair, prefill took 8.974 and 8.928 s.
 Decode reached 14.51 and 15.51 tok/s with different draft counts (97 and
 108). This single pair does not establish a decode gain.
+
+Repeating the five short prompts with 128-token replies after warmup
+also reduced mean prefill time. Story decode took 6.2% and 4.9% longer.
+DSpark accepted 42 and 45 drafts on that reply, down from 53 in each
+control. The change in total time switched sign between runs.
+
+| Run order | Mean prefill | Decode | Prompt + decode |
+| --- | ---: | ---: | ---: |
+| `656091f07` first | 1,800 → 1,748 ms | 17.63 → 17.22 tok/s | 45.31 → 45.90 s |
+| `656091f07` second | 1,808 → 1,759 ms | 17.42 → 17.35 tok/s | 45.79 → 45.68 s |
 
 ## Gorgon Halo (`gfx1151`, Radeon 8065S)
 
