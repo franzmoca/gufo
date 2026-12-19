@@ -302,6 +302,22 @@ Exact options not taken:
   three-drive `UD-Q4_K_XL` run read 349.8 instead of 356.3 MiB/token.
   Decode rose from 18.57 to 18.62 tok/s, but mean prompt time rose from
   2,062 to 2,112 ms. The same 12 replies took 190.30 s against 190.13 s.
+- Reading 52/34/14 instead of 47/39/14 of each expert during decode
+  (December 19, 2026), with a 139.92 GiB 990 PRO stripe overlapping the KIOXIA
+  one by 5%. Three-drive `UD-Q4_K_XL`, 101 GiB cap, old/new/new/old on fresh
+  servers, identical replies. Five 128-token replies: decode 17.45 → 16.72
+  tok/s, mean prompt 1,776 → 1,881 ms, read wait 30.3 → 32.9 ms/token. A cold
+  15,592-token prompt took 21.03 and 20.20 s against 21.08 and 20.71 s. A raw
+  read benchmark of the same splits had predicted 4-7% shorter stalls; with the
+  files' record layout it matched the old split's live stalls but predicted no
+  change for the new one, so it cannot choose a split.
+- Reading only the first ranks of a decode prediction (December 19, 2026).
+  Same setup, five 128-token replies, baselines 17.49 and 17.48 tok/s: four
+  ranks 17.11, three ranks 17.46, three ranks predicted on every layer 16.94.
+  Dropped prefetch fell from 48 to 18-29 GiB, but read wait did not fall.
+- Eviction by a fitted probability of reuse (age, use counts over four
+  half-lives and the histogram), replayed on a `UD-Q4_K_XL` trace: 5-6% fewer
+  decode misses than the current rule at best; Belady's optimum removes 51%.
 
 - Decode attempts, all bit-identical but not faster on `UD-Q2_K_XL`: the
   single-token router loading all 20 row chunks before its FMAs (26.1 →
