@@ -242,6 +242,18 @@ bool ds41_expert_store_attach_heads(ds41_expert_store* store,
   return false;
 }
 
+bool ds41_expert_store_attach_stripe(ds41_expert_store* store,
+                                     const char* path) {
+  if (!store || !path)
+    return false;
+  if (store->store->AttachStripe(path))
+    return true;
+  fprintf(stderr,
+          "ds41: expert stripe files are built by "
+          "tools/models/deepseek41flash/pack_expert_tails.py --stripe\n");
+  return false;
+}
+
 gufo::expert_stream::Store* ds41_expert_store_handle(ds41_expert_store* store) {
   return store ? store->store.get() : nullptr;
 }
