@@ -98,6 +98,13 @@ Replies are identical throughout.
 | Dense `Q6_K` (optional file) | `requantize_dense.py` rewrites the 27 layers whose dense weights `UD-IQ2_XXS` keeps at `Q8_0` (4.33 → 3.34 GiB); the experts are unchanged. Lossy, so not the default | Streamed 1214 `UD-IQ2_XXS`, DSpark, greedy, eight 300-token replies: 30.39 → 32.00 tok/s; a plain step 53.3 → 48.8 ms. Perplexity 5.584 → 5.591 on the 18.5K text (ΔNLL +0.0011 ± 0.0016) and 6.045 → 5.981 on the 3K one (−0.0107 ± 0.0068). Mean KL 0.022 on the 3K text, where the engine's batched and single-token paths differ by 0.018 on the same weights. `Q5_K` shared experts on top: 31.88 tok/s, perplexity 5.602 |
 | Lossless layout | `MXFP8` dense weights load, with decode, verification and FP16 prompt kernels, and a `BF16` or `F16` embedding table | A copy of 1214 `UD-IQ2_XXS` with every dense weight as `MXFP8` and a `BF16` embedding and head (no lossless file was run): perplexity 6.045 → 6.046 on the 3K and 5.584 → 5.595 on the 18.5K text (ΔNLL +0.0019 ± 0.0017). Kernels against `Q8_0`: decode and verification 1-13% less time, prompt batches level except attn_output_b (+9%) |
 | `BF16` head | Decode and verification read a `BF16` matrix past the 32 MiB cache once per batch, and the drafter's 2-bit head and its exact rerank take `BF16` and `MXFP8` | The same copy, DSpark, greedy, three 300-token replies: draft 31.9 → 5.0 ms and verification 110.8 → 92.7 ms a round, 22.3 → 33.0 tok/s (the `Q6_K` head and `Q8_0`/`Q6_K` dense weights of the original: 35.4) |
+| Victim rescan | When an exhausted victim list ties at `keep == 0`, rescan once excluding layer-local protected hits instead of returning `kNoSlot` and falling through to an emergency `hipMalloc` OOM | Fixed reproducible cold-start HTTP 500 OOM on cold 14.1K-token `UD-Q4_K_XL` prompts |
+| Wide gate, cold coverage | Estimate cold `miss_share` from `Stats::total_expert_bytes` so prompts with `miss_share >= 0.5` run wide 16K-row passes immediately without an initial 2,048-row probe pass | `UD-Q4_K_XL` (990 PRO + KIOXIA, greedy, DSpark), cold 14,150-token prompt: prefill 28.1 → 21.7-22.0 s (−22%), identical greedy output |
+| Large-expert stages | Trim `demand_stage_rows` (64 → 32) and `prefetch_stage_rows` (96 → 48) when `max_expert_bytes >= 16 MiB` | Reclaims +1.40 GiB into the expert cache on `UD-Q4_K_XL` (101.29 → 102.69 GiB) |
+| Abandoned prefetch | Wait-free `abandoned_mask` on `PrefetchJob` skips `hipMemcpyAsync` when a coordinated decode prefetch task lands after the layer already settled | Avoids wasted H2D copies on abandoned decode prefetches |
+| Pool wakeups and tail keepalive | Guard `start_.notify_all()` in `RunPhase`, unlock before `notify_one()` in `SubmitPrefetch`, and extend the 10 ms 4 KiB keepalive to drive 1 (`warm_tail`) | Keeps the tails drive in active power state between decode steps |
+| Dual-drive balancing | Per-drive index queues in `ReadPool` dispatch demand reads to whichever drive has fewer tasks in flight | `UD-Q4_K_XL` (990 PRO + KIOXIA): fixed drive 1 starvation on wide prefill (4.53 → 14.14 in flight, 4.38 → 5.76 GB/s); 12 × 256 DSpark greedy decode 16.80 (base) / 16.91 → 17.00 tok/s; cold 14.1K 64-tok decode 9.26 → 9.49 tok/s (ABBA), identical hashes |
+| v2 packed heads/tails + bulk `io_uring` | `GUFOETL1` v2 hotness-sorted `.expert-heads` (`[0..0.56]`) and `.expert-tails` (`[0.51..1.00]`, `+C` NOCOW) ordered by `kDefaultExpertRank`, read in bulk (`seed` and phases > 128 MiB) by single-submitter `io_uring` (`AsyncReader`) per drive with a dedicated batched H2D copy thread (`kSeqSlots = 32`), plain host-memory `seq_arena_` (avoiding stale bytes seen when `io_uring` `O_DIRECT` targeted `hipHostMalloc` on ROCm/`gfx1151`), and `kMaxBridgeBytes = 1 MiB` (bridging only the ~303 KiB overlap gaps on `heads.v2`) | `UD-Q4_K_XL` (990 PRO + KIOXIA, greedy, DSpark, identical hashes across all 13 `12×256` prompts and cold long): startup `expert seed` read 12.58-12.62 → 8.63-8.65 s (−31.4%); cold 14,150-token prefill 21.7-22.0 → 20.0-20.1 s (652 → 707 tok/s, −8.2%; 21.2 s / 712.6 tok/s on 15,110 tokens after `#2137`); bulk drive 0 / 1 throughput 4.93 / 5.76 → 6.91 / 6.60 GB/s (13.51 GB/s, 96.4% of raw `fio` 14.02 GB/s); 12 × 256 short prompts 2,540 → 2,295 ms (−9.6%) and decode 17.00 → 17.09 tok/s (17.23 tok/s with `#2137`) |
 
 The `UD-Q4_K_XL` host's drive (one DRAM-less AirDisk 2TB, 40 MiB host memory
 buffer, PCIe 4.0 x4, dm-crypt) throttles itself. Random direct reads run at
@@ -442,3 +449,28 @@ Rejected or not taken:
   49.8 KB of LDS leaves four waves per SIMD). With exactly 128 slots per
   expert the same work takes 54.6 ms: random routing loses ~9% to second
   tiles that decode every weight again for one or two 16-slot products.
+- Dual-NVMe `UD-Q4_K_XL` streaming variants tested on 990 PRO + KIOXIA (`12×256`
+  DSpark greedy, 102.7 GiB cache) and rejected:
+  - DSpark `verify_ms` prior and `0.18×` floor: under-drafted (2.94 → 2.40
+    proposed/round, 2.07 → 1.84 accepted/round, 958 → 1,036 rounds).
+  - Coordinated decode prefetch depth: `decode_prefetch_tasks = 32` with
+    reciprocal-rank raised dropped prefetch (171 → 211 GiB); `16` cut dropped
+    prefetch (170.6 → 130.6 GiB) but under-overlapped reads (17.09 → 16.83
+    tok/s, read wait 25.29 → 26.37 ms/tok). `24` remained optimal.
+  - Non-512 KiB balanced task chunking with `append_projection` interleaving:
+    lowered busy decode drive rates (6.47 + 4.98 → 6.06 + 4.69 GB/s).
+  - `admit_rows` 0.5 cutoff: lowered route hits (90.1% → 89.8%) despite +1.5 GiB
+    more cache.
+  - Side-stream D2D admission copy (`admit_stream`): flat/slower in ABC (16.95
+    vs 16.91 tok/s, short prompts 2,584 vs 2,533 ms).
+  - Sequential gap bridging extremes in `RunSequentialDrive`: `kMaxBridgeBytes`
+    of 24 MiB bridged ~42 GB of cached-expert gaps during cold 14.1K prefill
+    (21.7-22.0 → 23.1-23.3 s); `0` skipped the ~303 KiB `[51..56%]` overlap gaps
+    on `heads.v2` and dropped the 990 PRO out of sequential mode (6.11 → 4.53
+    GB/s, seed read 8.96 → 11.41 s, prefill 22.5-22.7 s). `1 MiB` hit the sweet
+    spot.
+  - Overlap split adjustments on v2 packed files (`bulk = 56/44`, `decode =
+    54/46`): moving the 303 KiB overlap gap to drive 1 slowed bulk drive 1
+    (6.18 → 5.48 GB/s, prefill 20.9-21.1 → 21.3 s), and a mid-slice `54/46`
+    decode cut slowed drive 1 (5.40 → 5.10 GB/s, 17.11 → 17.07 tok/s, read wait
+    25.02 → 25.76 ms/tok). `bulk = 51/49` and `decode = 56/44` stayed faster.
