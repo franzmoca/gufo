@@ -337,6 +337,21 @@ the decode difference changed sign. This check gives no clear speedup.
 | Direct first | 8.572 s | 9.050 s | 14.80 tok/s | 14.61 tok/s |
 | Baseline first | 8.970 s | 9.044 s | 15.09 tok/s | 15.64 tok/s |
 
+On the same setup with the 101 GiB cap, moving unstarted prompt reads
+to demand improved total prefill time in two pairs against `656091f07`.
+Each fresh server processed five short prompts and then 2,048 tokens of
+documentation, generating eight tokens per request. The story prompt took
+4 and 7 ms longer. The other five prompts improved in both pairs.
+
+| Run order | Baseline prefill | Unstarted reads on demand |
+| --- | ---: | ---: |
+| Baseline first | 18.700 s | 18.382 s |
+| Baseline second | 18.588 s | 18.304 s |
+
+On a separate cold pp2048/tg128 pair, prefill took 8.974 and 8.928 s.
+Decode reached 14.51 and 15.51 tok/s with different draft counts (97 and
+108). This single pair does not establish a decode gain.
+
 ## Gorgon Halo (`gfx1151`, Radeon 8065S)
 
 These tables come from a Gorgon Halo host: Ryzen AI Max+ PRO 495, Radeon

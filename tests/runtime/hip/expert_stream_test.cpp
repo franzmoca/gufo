@@ -1032,14 +1032,16 @@ bool AttachStripes(const Model& m, Store& store) {
 void StripedDecode(int32_t* routes) {
   Model m(16, 2, std::vector<std::vector<uint64_t>>(3, {8192, 8192}));
   Policy policy;
-  policy.prefetch_stage_rows = 4;
+  policy.prefetch_stage_rows = 32;
   policy.cache_limit_bytes = 24 * m.Slot(0);
   // No seed measures a rate here: fix the reads in flight.
   policy.decode_prefetch_tasks = 24;
   auto store = Store::Create(m.layout, policy);
   hipEvent_t done = nullptr;
   if (!m.ok || !store || !AttachStripes(m, *store) ||
-      !store->Fit(28 * m.Slot(0)) || hipEventCreate(&done) != hipSuccess) {
+      !store->Fit(policy.cache_limit_bytes +
+                  policy.prefetch_stage_rows * m.Slot(0)) ||
+      hipEventCreate(&done) != hipSuccess) {
     Check(false, "striped decode setup");
     return;
   }
@@ -1092,6 +1094,15 @@ void StripedDecode(int32_t* routes) {
   Check(store->Release(1) && store->Restore() && run.Run(0, {8, 9}) &&
             predict(1) && run.Run(1, {10, 11}),
         "striped decode after release");
+  // Submit more tasks than workers, then adopt without waiting. Every
+  // expert must be read exactly once, wherever the pool stopped.
+  const std::vector<int32_t> scan{0, 1, 2,  3,  4,  5,  6,  7,
+                                  8, 9, 10, 11, 12, 13, 14, 15};
+  const auto start = store->GetStats();
+  Check(store->Prefetch(2, scan.data(), scan.size()) && run.Run(2, scan) &&
+            store->GetStats().bytes_read ==
+                start.bytes_read + scan.size() * m.Slot(2),
+        "striped demand completes the prefetch once");
   (void)hipEventDestroy(done);
 }
 

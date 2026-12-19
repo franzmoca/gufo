@@ -2427,6 +2427,13 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     adopted = store->readers->Resolve(window, next_window,
                                       n_tokens >= policy.sweep_tokens, missing,
                                       &dropped);
+  // A queued prediction can still be entirely unread at adoption. With
+  // stripes, let demand read that expert straight into its cache slot.
+  // Partially filled rows must keep their original destination.
+  if (adopted && !adopted->coordinated && store->stripes_complete)
+    for (uint32_t e : adopted->experts)
+      if (adopted->task_begin[e] >= adopted->taken)
+        adopted->task_count[e] = 0;
   store->stats.bytes_read += dropped;
   store->stats.prefetch_dropped_bytes += dropped;
   /* The slots lent to the previous call are free of readers now: every
