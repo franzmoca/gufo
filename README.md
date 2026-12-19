@@ -29,6 +29,57 @@ and checks each one against the original before optimizing it. Its cache is buil
 resend long conversations, and extensions let you bring your own model. Large
 models can also run across [two machines](docs/two-machines.md) joined by USB4.
 
+## Experimental branch: `perf/ds41-streaming-ports` (Multi-Drive Streamed DeepSeek V4.1 Flash)
+
+This fork branch adds **N-drive packed-stripe expert streaming** (up to 8 NVMe/USB4 drives) on top of upstream `gufo-org/gufo` for large streamed MoE builds such as `DeepSeek-V4.1-Flash-1214` `UD-Q4_K_XL` (keeping full weight quality without dense requantization):
+
+- **Hotness-sorted `GUFOETL1` v2 stripes (`*.expert-stripe.0..N-1`):** packs every expert's `gate`, `up`, and `down` projections into contiguous, 4 KiB-aligned, hotness-ordered stripe files across N drives (with automatic fallback to `.expert-heads`/`.expert-tails`).
+- **Per-drive `io_uring` bulk sweeps:** single-submitter `io_uring` reader + decoupled batched H2D copy thread per drive (plain host-memory arena, per-drive queue depth), reaching **96.4% of raw 3-drive `fio` bandwidth** (`16.74 / 17.36 GB/s`).
+- **Weighted multi-drive decode & direct-to-slot reads:** dispatches burst decode reads proportional to each drive's share (`inflight / weight`), keeps all stripe drives awake on a 10 ms 4 KiB keepalive, and reads admitted striped misses directly into cache slots (skipping Stream 0 D2D staging copies).
+
+### Measured results (`gfx1151` Strix Halo 128 GiB, `UD-Q4_K_XL`, DSpark greedy)
+
+| Setup (identical greedy hashes throughout) | Startup `seed` read (~102.5 GiB) | Cold ~15K prefill | `12×256` short prompts | `12×256` decode |
+| --- | ---: | ---: | ---: | ---: |
+| 2-drive v1 (`p1`, 990 PRO + KIOXIA) | `12.6 s` | `21.7–22.0 s` (`652 tok/s`) | `2,540 ms` | `17.00 tok/s` |
+| 2-drive v2 + `io_uring` | `8.6 s` | `21.2 s` (`713 tok/s`) | `2,295 ms` | `17.23 tok/s` |
+| **3-drive v2 (`47/39/14`, + USB4 NVMe, direct-to-slot)** | **`6.8–7.3 s`** | **`20.2–21.0 s` (`734–756 tok/s`)** | **`2,031 ms`** | **`18.67–18.70 tok/s`** |
+
+See [docs/internal/models/deepseek-v4.1-flash/EXPERIMENTS.md](docs/internal/models/deepseek-v4.1-flash/EXPERIMENTS.md) for the full experiment log.
+
+### Quickstart for trying this branch
+
+1. **Build `gufo`:**
+   ```sh
+   nix develop -c cmake --preset release
+   nix develop -c cmake --build --preset release --target gufo --parallel 8
+   ```
+2. **Pack N-drive v2 stripes** (choose `--weights` proportional to each drive's sustained `fio --direct=1` speed; use `--rank-inc` with `src/models/deepseek41flash/runtime/expert_rank.inc` or a `DS41_EXPERT_HISTOGRAM_V1` file):
+   ```sh
+   nix develop -c python3 -u tools/models/deepseek41flash/pack_expert_tails.py \
+     --model /path/to/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf \
+     --stripe-out /mnt/nvme0/ds41.expert-stripe.0 \
+     --stripe-out /mnt/nvme1/ds41.expert-stripe.1 \
+     --stripe-out /mnt/usb4/ds41.expert-stripe.2 \
+     --weights 47,39,14 \
+     --rank-inc src/models/deepseek41flash/runtime/expert_rank.inc \
+     --verify 200
+   ```
+   *(You can also pass explicit `--stripe PATH:START:END` ranges. On btrfs, `pack_expert_tails.py` automatically marks new stripe files `+C` NOCOW for `O_DIRECT`. On XFS/ext4, mount stripe drives with `noatime,discard`. For USB4 enclosures, prefer **TLC** NVMe drives; if using a QLC drive, keep its stripe small enough to stay in pSLC.)*
+3. **Symlink the stripes beside shard 1** (and optionally place a matching `DS41_EXPERT_HISTOGRAM_V1` file at `MODEL-00001-of-NNNNN.gguf.expert-histogram`):
+   ```sh
+   M=/path/to/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf
+   ln -sfn /mnt/nvme0/ds41.expert-stripe.0 "${M}.expert-stripe.0"
+   ln -sfn /mnt/nvme1/ds41.expert-stripe.1 "${M}.expert-stripe.1"
+   ln -sfn /mnt/usb4/ds41.expert-stripe.2  "${M}.expert-stripe.2"
+   ```
+4. **Serve with `--stream-experts`** — Gufo auto-discovers `*.expert-stripe.0..N-1` on startup and logs per-drive throughput:
+   ```sh
+   ./build/release/gufo serve --host 127.0.0.1 --port 8080 --sessions 1 \
+     llm --model "$M" --context 32768 --stream-experts \
+     --speculative dspark --dspark-model /path/to/DSpark-draft.gguf
+   ```
+
 ## Choose a model
 
 <p align="center">
