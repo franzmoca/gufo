@@ -291,6 +291,18 @@ struct TailSource {
   uint64_t stride = 0;  // bytes between consecutive records in the packed file
 };
 
+/* A packed stripe file (GUFOETL1 v1/v2) holding a contiguous byte slice of
+ * each expert's projections, optionally sorted by hotness rank. */
+struct Stripe {
+  platform::PlatformFile file = platform::kInvalidFile;
+  platform::PlatformFile direct = platform::kInvalidFile;
+  std::vector<std::array<TailSource, kMaxPieces>> slices;  // [layer][piece]
+  std::vector<uint16_t> slot_of;  // [layer * n_expert + e], empty if identity
+  uint32_t start_ppm = 0;
+  uint32_t end_ppm = 0;
+  float weight = 1.0f;
+};
+
 /* A recorded router prediction: the ids live in caller-owned pinned memory
  * and are valid until the event is waited on and the job submitted. */
 struct Prediction {
@@ -382,7 +394,8 @@ struct Store::Impl {
   std::condition_variable warm_cv;
   bool warm_armed = false;
   bool warm_stopping = false;
-  platform::PlatformFile warm_tail = platform::kInvalidFile;
+  std::vector<platform::PlatformFile> warm_files;
+  bool warm_stripes_only = false;
   std::chrono::steady_clock::time_point warm_until{};
   std::mutex pred_mutex;
   std::condition_variable pred_cv, pred_done;
@@ -427,21 +440,74 @@ struct Store::Impl {
   int32_t* routes_host = nullptr;
   size_t routes_capacity = 0;
   std::vector<platform::PlatformFile> owned_files;  // handles the store opened
-  /* With an expert-tails file on a second drive, every piece read is
-   * split: the head from the model file, the tail from the tails file, so
-   * both drives read at once. */
-  std::vector<std::array<TailSource, kMaxPieces>> tail;  // per layer
-  std::vector<uint16_t> tail_slot;  // [layer * n_expert + e], empty if identity
-  platform::PlatformFile tail_file = platform::kInvalidFile;
-  platform::PlatformFile tail_direct = platform::kInvalidFile;
   /* Reads in flight per decode prediction (Store::DecodePrefetchTasks),
    * set at creation or by the seed's measured rate; read by the prediction
    * thread. */
   std::atomic<uint32_t> decode_tasks{0};
-  std::vector<std::array<TailSource, kMaxPieces>> head;  // per layer (v2)
-  std::vector<uint16_t> head_slot;  // [layer * n_expert + e], empty if identity
-  platform::PlatformFile head_file = platform::kInvalidFile;
-  platform::PlatformFile head_direct = platform::kInvalidFile;
+  /* Packed stripe files (GUFOETL1 v1/v2). Either a complete N-drive stripe set
+   * covering [0..100%] of every projection (stripes_complete == true), or a
+   * single legacy tails file covering [cut..100%] paired with the GGUF shards.
+   */
+  std::vector<Stripe> stripes;
+  bool stripes_complete = false;
+  bool stripes_all_ranked = false;
+  void update_stripe_config() {
+    std::sort(stripes.begin(), stripes.end(),
+              [](const Stripe& a, const Stripe& b) {
+                return a.start_ppm != b.start_ppm ? a.start_ppm < b.start_ppm
+                                                  : a.end_ppm < b.end_ppm;
+              });
+    bool complete = !stripes.empty();
+    for (uint32_t l = 0; l < n_layer && complete; ++l) {
+      for (uint32_t p = 0; p < n_pieces && complete; ++p) {
+        const uint64_t bytes = source[l][p].bytes;
+        if (stripes.front().slices[l][p].start != 0 ||
+            stripes.back().slices[l][p].end != bytes) {
+          complete = false;
+          break;
+        }
+        for (size_t i = 0; i + 1 < stripes.size(); ++i) {
+          if (stripes[i + 1].slices[l][p].start > stripes[i].slices[l][p].end) {
+            complete = false;
+            break;
+          }
+        }
+      }
+    }
+    stripes_complete = complete;
+    stripes_all_ranked = complete && std::all_of(stripes.begin(), stripes.end(),
+                                                 [](const Stripe& s) {
+                                                   return !s.slot_of.empty();
+                                                 });
+    std::vector<ReadPool::DriveConfig> cfgs;
+    if (stripes_complete) {
+      float max_w = 0.0f;
+      for (const Stripe& s : stripes)
+        max_w = std::max(max_w, s.weight);
+      if (max_w <= 0.0f)
+        max_w = 1.0f;
+      for (const Stripe& s : stripes) {
+        const float rel = s.weight / max_w;
+        const uint32_t slots = rel < 0.35f ? 8u : (rel < 0.70f ? 16u : 32u);
+        cfgs.push_back({s.weight, slots});
+      }
+      readers->ConfigureDrives(cfgs, stripes_all_ranked);
+    } else if (stripes.size() == 1 && stripes[0].start_ppm > 0 &&
+               stripes[0].end_ppm == 1000000) {
+      const float tail_w = stripes[0].weight;
+      const float head_w = std::max(0.01f, 1.0f - tail_w);
+      cfgs = {{head_w, 32u}, {tail_w, 32u}};
+      readers->ConfigureDrives(cfgs, false);
+    } else {
+      readers->ConfigureDrives({{1.0f, 32u}}, false);
+    }
+    std::lock_guard lock(warm_mutex);
+    warm_files.clear();
+    for (const Stripe& s : stripes)
+      if (platform::FileValid(s.direct))
+        warm_files.push_back(s.direct);
+    warm_stripes_only = stripes_complete && !warm_files.empty();
+  }
   std::vector<Slot> slots;
   /* Slot sizes: the distinct per-layer expert sizes, ascending. The builds
    * mix block types, so one largest-expert slot size wasted 14-16% of the
@@ -1087,7 +1153,6 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
   store->n_pieces = layout.pieces;
   store->split_rows = layout.max_batch_tokens * layout.top_k;
   store->source.resize(n_layer);
-  store->tail.resize(n_layer);
   store->clock.assign(n_layer, 0);
   store->layer_class.assign(n_layer, 0);
   store->entry_table =
@@ -1281,11 +1346,15 @@ T read_le(const uint8_t* p) {
 
 }  // namespace
 
-bool attach_packed(Store::Impl* store, const char* path, bool expect_head) {
+enum class AttachMode { kTail, kHead, kStripe };
+
+bool attach_packed(Store::Impl* store, const char* path, AttachMode mode) {
   if (!path)
     return false;
   const char* tag = store->policy.log_tag.c_str();
-  const char* kind = expect_head ? "heads" : "tails";
+  const char* kind = mode == AttachMode::kHead
+                         ? "heads"
+                         : (mode == AttachMode::kTail ? "tails" : "stripe");
   const uint32_t n_layer = store->n_layer;
   const uint32_t n_pieces = store->n_pieces;
   const uint32_t n_expert = store->n_expert;
@@ -1295,6 +1364,8 @@ bool attach_packed(Store::Impl* store, const char* path, bool expect_head) {
                                        why);
     return false;
   };
+  if (store->stripes.size() >= kMaxDrives)
+    return fail("maximum number of stripes already attached");
   std::string error;
   const platform::PlatformFile fd = platform::OpenReadFile(path, &error);
   if (!platform::FileValid(fd))
@@ -1307,7 +1378,7 @@ bool attach_packed(Store::Impl* store, const char* path, bool expect_head) {
   const uint32_t version = ok ? read_le<uint32_t>(h + 8) : 0;
   if (!ok || std::memcmp(h, kTailMagic, sizeof(kTailMagic)) != 0 ||
       (version != kTailVersion && version != kTailVersionV2) ||
-      (version == kTailVersion && expect_head) ||
+      (version == kTailVersion && mode == AttachMode::kHead) ||
       read_le<uint32_t>(h + 12) != n_layer ||
       read_le<uint32_t>(h + 16) != n_expert) {
     platform::CloseFile(fd);
@@ -1326,10 +1397,13 @@ bool attach_packed(Store::Impl* store, const char* path, bool expect_head) {
     flags = read_le<uint32_t>(h + 28);
     n_files = read_le<uint32_t>(h + 32);
     pos = 36;
-    if (static_cast<bool>(flags & kTailFlagIsHead) != expect_head) {
+    if (mode == AttachMode::kHead && !(flags & kTailFlagIsHead)) {
       platform::CloseFile(fd);
-      return fail(expect_head ? "file is a tails file, not heads"
-                              : "file is a heads file, not tails");
+      return fail("file is a tails file, not heads");
+    }
+    if (mode == AttachMode::kTail && (flags & kTailFlagIsHead)) {
+      platform::CloseFile(fd);
+      return fail("file is a heads file, not tails");
     }
   }
   std::vector<uint64_t> file_size(n_files);
@@ -1365,9 +1439,9 @@ bool attach_packed(Store::Impl* store, const char* path, bool expect_head) {
       ok = bytes == src.bytes && base == src.offset && start < end &&
            end <= bytes && padded >= end - start && file < n_files && size &&
            *size == file_size[file];
-      if (expect_head)
+      if (mode == AttachMode::kHead)
         ok = ok && start == 0 && end < bytes;
-      else
+      else if (mode == AttachMode::kTail)
         ok = ok && start > 0 && end == bytes;
       slices[l][p].start = start;
       slices[l][p].end = end;
@@ -1455,22 +1529,18 @@ bool attach_packed(Store::Impl* store, const char* path, bool expect_head) {
     store->owned_files.push_back(reopened);
   }
   const bool ranked = !slot_of.empty();
-  if (expect_head) {
-    store->head_file = file_handle;
-    store->head_direct = direct_handle;
-    store->head = std::move(slices);
-    store->head_slot = std::move(slot_of);
-  } else {
-    store->tail_file = file_handle;
-    store->tail_direct = direct_handle;
-    store->tail = std::move(slices);
-    store->tail_slot = std::move(slot_of);
-    store->readers->SetTailFile(store->tail_file);
-    if (platform::FileValid(store->tail_direct)) {
-      std::lock_guard lock(store->warm_mutex);
-      store->warm_tail = store->tail_direct;
-    }
-  }
+  Stripe stripe;
+  stripe.file = file_handle;
+  stripe.direct = direct_handle;
+  stripe.slices = std::move(slices);
+  stripe.slot_of = std::move(slot_of);
+  stripe.start_ppm = start_ppm;
+  stripe.end_ppm = end_ppm;
+  stripe.weight = end_ppm > start_ppm
+                      ? static_cast<float>(end_ppm - start_ppm) / 1e6f
+                      : 1.0f;
+  store->stripes.push_back(std::move(stripe));
+  store->update_stripe_config();
   gufo::server::Logger::LogFormatted(
       gufo::server::LogLevel::kInfo, tag,
       "expert %s %s (v%u%s): %.2f GiB, [%.0f%%..%.0f%%] of each expert", kind,
@@ -1480,11 +1550,15 @@ bool attach_packed(Store::Impl* store, const char* path, bool expect_head) {
 }
 
 bool Store::AttachTails(const char* path) {
-  return attach_packed(impl_.get(), path, false);
+  return attach_packed(impl_.get(), path, AttachMode::kTail);
 }
 
 bool Store::AttachHeads(const char* path) {
-  return attach_packed(impl_.get(), path, true);
+  return attach_packed(impl_.get(), path, AttachMode::kHead);
+}
+
+bool Store::AttachStripe(const char* path) {
+  return attach_packed(impl_.get(), path, AttachMode::kStripe);
 }
 
 namespace {
@@ -1593,23 +1667,21 @@ static bool seed_cache(Store::Impl* store) {
 
   std::vector<ReadTask> tasks;
   uint64_t bytes = 0;
-  const bool has_packed = platform::FileValid(store->head_file) ||
-                          platform::FileValid(store->tail_file);
+  const bool has_packed =
+      store->stripes_complete ||
+      (store->stripes.size() == 1 && store->stripes[0].start_ppm > 0 &&
+       store->stripes[0].end_ppm == 1000000);
   for (uint32_t l = 0; l < n_layer; ++l) {
     auto& layer_list = by_layer_alloc[l];
     if (layer_list.empty())
       continue;
-    if (has_packed) {
-      const auto& smap =
-          !store->head_slot.empty() ? store->head_slot : store->tail_slot;
-      if (!smap.empty())
-        std::sort(layer_list.begin(), layer_list.end(),
-                  [&](const auto& a, const auto& b) {
-                    return smap[size_t{l} * store->n_expert + a.first] <
-                           smap[size_t{l} * store->n_expert + b.first];
-                  });
-      else
-        std::sort(layer_list.begin(), layer_list.end());
+    if (has_packed && !store->stripes[0].slot_of.empty()) {
+      const auto& smap = store->stripes[0].slot_of;
+      std::sort(layer_list.begin(), layer_list.end(),
+                [&](const auto& a, const auto& b) {
+                  return smap[size_t{l} * store->n_expert + a.first] <
+                         smap[size_t{l} * store->n_expert + b.first];
+                });
     } else {
       std::sort(layer_list.begin(), layer_list.end());
     }
@@ -1640,8 +1712,7 @@ static bool seed_cache(Store::Impl* store) {
     }
   }
 
-  const bool use_seq =
-      platform::FileValid(store->head_file) && !store->head_slot.empty();
+  const bool use_seq = store->stripes_all_ranked;
   const bool ok = tasks.empty() || store->readers->RunPhase(
                                        0, tasks, nullptr, nullptr, {}, use_seq);
   const auto t_read = std::chrono::steady_clock::now();
@@ -1719,58 +1790,61 @@ uint64_t task_bytes(uint64_t offset, uint64_t left, uint64_t unit) {
  * a worker reads a task whole into its pinned buffer. */
 void append_reads(platform::PlatformFile file, platform::PlatformFile direct,
                   uint64_t offset, uint64_t bytes, uint8_t* dst,
-                  std::vector<ReadTask>& tasks, uint64_t unit) {
+                  std::vector<ReadTask>& tasks, uint64_t unit,
+                  uint8_t drive = 0) {
   for (uint64_t done = 0; done < bytes;) {
     const uint64_t n = task_bytes(offset + done, bytes - done, unit);
-    tasks.push_back({file, direct, offset + done, n, dst + done});
+    tasks.push_back({file, direct, offset + done, n, dst + done, drive});
     done += n;
   }
 }
 
 /* Reads of one expert's piece p into dst: the whole span from the model
- * file, or with an expert-tails file its head from the model file and its
- * tail from the tails file, queued next to each other so the two drives read
- * together. */
+ * file, across a complete N-drive stripe set, or split between the model file
+ * and a legacy tails file. */
 void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
                        uint32_t e, uint8_t* dst, std::vector<ReadTask>& tasks,
                        uint64_t unit, bool bulk) {
   const Source& src = store->source[layer][p];
+  if (store->stripes_complete) {
+    uint64_t cur = 0;
+    const size_t n = store->stripes.size();
+    for (size_t i = 0; i < n; ++i) {
+      const Stripe& st = store->stripes[i];
+      const TailSource& ts = st.slices[layer][p];
+      const uint32_t slot =
+          st.slot_of.empty() ? e
+                             : st.slot_of[size_t{layer} * store->n_expert + e];
+      uint64_t cut = ts.end;
+      if (i + 1 < n) {
+        const TailSource& next = store->stripes[i + 1].slices[layer][p];
+        if (next.start < ts.end)
+          cut = bulk ? next.start : ts.end;
+      }
+      if (cut > cur) {
+        append_reads(st.file, st.direct,
+                     ts.first + (uint64_t)slot * ts.stride + (cur - ts.start),
+                     cut - cur, dst + cur, tasks, unit,
+                     static_cast<uint8_t>(i));
+        cur = cut;
+      }
+    }
+    return;
+  }
   const uint64_t offset = src.offset + (uint64_t)e * src.bytes;
-  const bool has_tail =
-      platform::FileValid(store->tail_file) && store->tail[layer][p].stride;
-  if (!has_tail) {
-    append_reads(src.file, src.direct, offset, src.bytes, dst, tasks, unit);
+  if (store->stripes.size() == 1 && store->stripes[0].start_ppm > 0 &&
+      store->stripes[0].end_ppm == 1000000) {
+    const Stripe& st = store->stripes[0];
+    const TailSource& t = st.slices[layer][p];
+    const uint32_t t_slot =
+        st.slot_of.empty() ? e
+                           : st.slot_of[size_t{layer} * store->n_expert + e];
+    append_reads(src.file, src.direct, offset, t.start, dst, tasks, unit, 0);
+    append_reads(st.file, st.direct, t.first + (uint64_t)t_slot * t.stride,
+                 src.bytes - t.start, dst + t.start, tasks, unit, 1);
     return;
   }
-  const TailSource& t = store->tail[layer][p];
-  const uint32_t t_slot =
-      store->tail_slot.empty()
-          ? e
-          : store->tail_slot[size_t{layer} * store->n_expert + e];
-  const bool has_head = platform::FileValid(store->head_file) &&
-                        store->head[layer][p].stride &&
-                        t.start <= store->head[layer][p].end;
-  if (has_head) {
-    const TailSource& h = store->head[layer][p];
-    const uint32_t h_slot =
-        store->head_slot.empty()
-            ? e
-            : store->head_slot[size_t{layer} * store->n_expert + e];
-    /* When heads and tails overlap ([t.start..h.end]), decode uses the larger
-     * head share (h.end) and bulk prefill/seed shifts the overlap band to the
-     * tails drive (t.start) to match sustained sequential speeds. */
-    const uint64_t cut = bulk ? t.start : h.end;
-    append_reads(store->head_file, store->head_direct,
-                 h.first + (uint64_t)h_slot * h.stride, cut, dst, tasks, unit);
-    append_reads(store->tail_file, store->tail_direct,
-                 t.first + (uint64_t)t_slot * t.stride + (cut - t.start),
-                 src.bytes - cut, dst + cut, tasks, unit);
-    return;
-  }
-  append_reads(src.file, src.direct, offset, t.start, dst, tasks, unit);
-  append_reads(store->tail_file, store->tail_direct,
-               t.first + (uint64_t)t_slot * t.stride, src.bytes - t.start,
-               dst + t.start, tasks, unit);
+  append_reads(src.file, src.direct, offset, src.bytes, dst, tasks, unit, 0);
 }
 
 /* Demand read tasks. Experts with a stage row (`row_of`, assigned in
@@ -1798,14 +1872,16 @@ std::vector<ReadTask> build_read_tasks(const Store::Impl* store, uint32_t layer,
   for (uint32_t p = 1; p < n_pieces; ++p)
     within[p] = within[p - 1] + src[p - 1].bytes;
   std::vector<ReadTask> tasks;
-  if (bulk && (platform::FileValid(store->head_file) ||
-               platform::FileValid(store->tail_file))) {
+  const bool has_packed =
+      store->stripes_complete ||
+      (store->stripes.size() == 1 && store->stripes[0].start_ppm > 0 &&
+       store->stripes[0].end_ppm == 1000000);
+  if (bulk && has_packed) {
     std::vector<uint32_t> missing_e;
     for (uint32_t e = 0; e < n_expert; ++e)
       if (row_of[e] != kNoSlot || base_of[e])
         missing_e.push_back(e);
-    const auto& smap =
-        !store->head_slot.empty() ? store->head_slot : store->tail_slot;
+    const auto& smap = store->stripes[0].slot_of;
     if (!smap.empty())
       std::sort(missing_e.begin(), missing_e.end(),
                 [&](uint32_t a, uint32_t b) {
@@ -1831,7 +1907,7 @@ std::vector<ReadTask> build_read_tasks(const Store::Impl* store, uint32_t layer,
       const uint32_t first = e++;
       uint8_t* dst =
           store->stage[0][p] + (uint64_t)row_of[first] * src[p].bytes;
-      if (platform::FileValid(store->tail_file)) {
+      if (has_packed) {
         append_projection(store, layer, p, first, dst, tasks, unit);
         continue;
       }
@@ -2021,11 +2097,13 @@ void WarmWork(Store::Impl* store) {
         store->warm_armed = false;
         break;
       }
-      const platform::PlatformFile tail = store->warm_tail;
+      const auto extra = store->warm_files;
+      const bool stripes_only = store->warm_stripes_only;
       lock.unlock();
-      (void)read_at(file, page, kDirectAlign, offset);
-      if (platform::FileValid(tail))
-        (void)read_at(tail, page, kDirectAlign, 0);
+      if (!stripes_only)
+        (void)read_at(file, page, kDirectAlign, offset);
+      for (platform::PlatformFile wf : extra)
+        (void)read_at(wf, page, kDirectAlign, 0);
       lock.lock();
     }
     if (store->warm_stopping)
@@ -2505,9 +2583,8 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
         }
       }
     }
-    const bool use_seq = demand_bytes > kBurstBytes &&
-                         platform::FileValid(store->head_file) &&
-                         !store->head_slot.empty();
+    const bool use_seq =
+        demand_bytes > kBurstBytes && store->stripes_all_ranked;
     if (!store->readers->RunPhase(next_window, tasks, overlap, overlap_context,
                                   info, use_seq) ||
         (adopted && adopted->coordinated && adopted->failed.load())) {
@@ -2619,11 +2696,16 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
       if (!ds.reads)
         continue;
       const double busy = static_cast<double>(ds.busy_ns);
+      char label[32];
+      if (store->stripes_complete)
+        std::snprintf(label, sizeof(label), "stripe %zu", d);
+      else
+        std::snprintf(label, sizeof(label), "%s", d ? "tails" : "model");
       gufo::server::Logger::LogFormatted(
           gufo::server::LogLevel::kInfo, tag,
           "expert reads drive %zu (%s): %.2f GB/s while busy, busy %.1f%% of "
           "wall, %.2f in flight while busy, %.0f KiB a read, %.2f MiB/token",
-          d, d ? "tails" : "model", busy ? ds.bytes / busy : 0.0,
+          d, label, busy ? ds.bytes / busy : 0.0,
           wall > 0 ? 100.0 * busy / wall : 0.0,
           busy ? static_cast<double>(ds.depth_ns) / busy : 0.0,
           static_cast<double>(ds.bytes) / ds.reads / 1024.0,
