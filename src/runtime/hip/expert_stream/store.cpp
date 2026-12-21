@@ -1789,27 +1789,6 @@ std::array<uint32_t, kMaxPieces> piece_order(const Store::Impl* store,
   return order;
 }
 
-/* The bytes of the next task of a span at `offset` with `left` bytes to
- * go: at most `unit`, ending on a kDirectAlign file offset unless it
- * ends the span, so neighbouring direct reads share no block. */
-uint64_t task_bytes(uint64_t offset, uint64_t left, uint64_t unit) {
-  const uint64_t cut = (offset + unit) / kDirectAlign * kDirectAlign;
-  return std::min(left, cut - offset);
-}
-
-/* Reads of `bytes` from `offset` of a file into dst, split by task_bytes:
- * a worker reads a task whole into its pinned buffer. */
-void append_reads(platform::PlatformFile file, platform::PlatformFile direct,
-                  uint64_t offset, uint64_t bytes, uint8_t* dst,
-                  std::vector<ReadTask>& tasks, uint64_t unit,
-                  uint8_t drive = 0) {
-  for (uint64_t done = 0; done < bytes;) {
-    const uint64_t n = task_bytes(offset + done, bytes - done, unit);
-    tasks.push_back({file, direct, offset + done, n, dst + done, drive});
-    done += n;
-  }
-}
-
 /* Reads of one expert's piece p into dst: the whole span from the model
  * file, across a complete N-drive stripe set, or split between the model file
  * and a legacy tails file. */
