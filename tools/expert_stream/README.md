@@ -13,11 +13,14 @@ and numpy; `trace_compare.py` needs only the standard library.
 | `trace_compare.py` | Check that two traces record the same cache decisions |
 | `prefetch_sim.py` | Compare prefetch policies, and check the cache model against the recorded hits |
 | `evict_sim.py` | Compare eviction rules, LRU and Belady's offline optimum |
+| `store_replay.py` | Replay the store's current rule (classes, cycle shift, near misses, admission, victim lists) with other Policy values; `--validate` checks it against the recorded hits |
 
 ```sh
 python3 tools/expert_stream/trace_compare.py A.bin B.bin
 python3 tools/expert_stream/prefetch_sim.py TRACE
 python3 tools/expert_stream/evict_sim.py TRACE current,lru,belady
+python3 tools/expert_stream/store_replay.py TRACE --validate
+python3 tools/expert_stream/store_replay.py TRACE max_class=7 max_class=4 'coverage=0.5:3:7'
 ```
 
 `prefetch_sim.py` and `evict_sim.py` model the store's rule before frequency
@@ -27,10 +30,10 @@ DeepSeek V4.1 Flash (top-6 predictions); edit them for a model with another
 top-k. Prefetch policies need router predictions in the trace
 (`Store::TracePrediction`); without them only the cache figures apply.
 
-## Format, version 2
+## Format, version 3
 
 Little-endian, packed. The file starts with the 8 bytes `GUFOXTRC` and a
-`u32` version (2). Records follow, each a one-byte tag:
+`u32` version (3). Records follow, each a one-byte tag:
 
 `S`, before the first prepare: the cache as seeded. Another follows before
 the next prepare whenever `Fit`, `Release` or `Restore` changed the cache;
@@ -44,7 +47,7 @@ the replay tools start from the last one and skip the prepares before it.
 | size classes, then each class's slot bytes | `u32`, classes × `u64` |
 | per layer: size class, token clock, each piece's bytes per expert | `u32 u64`, pieces × `u64` |
 | slots, then (size class, layer, expert) per slot; free slots hold `0xFFFFFFFF` | `u32`, slots × 3 × `u32` |
-| per layer, per expert: uses, tick of the last use | layers × experts × (`f64 u64`) |
+| per layer, per expert: uses, tick of the last use, layer clock at the last use | layers × experts × (`f64 u64 u64`) |
 
 `P`, per prepare (seeding is not traced):
 
@@ -55,6 +58,7 @@ the replay tools start from the last one and skip the prepares before it.
 | read wait ns, demand bytes, adopted prefetch bytes | 3 × `u64` |
 | routes: expert per row, -1 for a dropped row | tokens × top_k × `i32` |
 | hits: 1 when the row's expert was cached before admission | tokens × top_k × `u8` |
+| near misses: the experts ranked past top_k whose ages restarted, in the order applied (batches of at most recent_rows tokens) | `u32` count, count × `i32` |
 
 `Q`, a caller's router prediction, right after its target layer's `P`:
 
@@ -63,7 +67,8 @@ the replay tools start from the last one and skip the prepares before it.
 | target layer, lead (layers ahead), tokens, k | 4 × `u32` |
 | predicted experts | tokens × k × `i32` |
 
-Version 1 (deepseek41 traces before the store moved here) has no header; its
+Version 2 records neither the clock at each expert's last use nor the near
+misses. Version 1 (deepseek41 traces before the store moved here) has no header; its
 `S` starts with a `u32` version 1 and records neither pieces, margin, chunk
 size, policy nor clocks, and each layer holds `u32 class, u64 expert bytes`.
-`expert_trace.py` reads both.
+`expert_trace.py` reads all three.
