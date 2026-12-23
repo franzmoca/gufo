@@ -230,7 +230,7 @@ MapResult MapClassPages(int device, ClassRange& range, uint64_t bytes,
 /* A routing trace (Policy::trace_path) starts with kTraceMagic and the
  * format version; records follow. */
 constexpr char kTraceMagic[8] = {'G', 'U', 'F', 'O', 'X', 'T', 'R', 'C'};
-constexpr uint32_t kTraceVersion = 2;
+constexpr uint32_t kTraceVersion = 3;
 /* Read tasks are at most 1 MiB, cut at kDirectAlign file offsets: a missed
  * expert's piece spreads over the workers instead of one worker's
  * single-stream read (3 MB through dm-crypt: 4.2 ms as one read, 2.0 ms as
@@ -1914,6 +1914,7 @@ void trace_snapshot(Store::Impl* store) {
     for (uint32_t e = 0; e < store->n_expert; ++e) {
       trace_put(f, store->entry(l, e).uses);
       trace_put(f, store->entry(l, e).last);
+      trace_put(f, store->entry(l, e).used_at);
     }
 }
 
@@ -2364,6 +2365,9 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     (void)std::fwrite(ids.data(), sizeof(int32_t), n_routes, f);
     for (size_t i = 0; i < n_routes; ++i)
       trace_put(f, static_cast<uint8_t>(ids[i] >= 0 && !missing[ids[i]]));
+    // The ranks past top_k whose ages restarted, in the order applied.
+    trace_put(f, static_cast<uint32_t>(ranked.size()));
+    (void)std::fwrite(ranked.data(), sizeof(int32_t), ranked.size(), f);
   }
   store->stats.stall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now() - start)

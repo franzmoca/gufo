@@ -12,7 +12,7 @@ import struct
 import sys
 
 MAGIC = b"GUFOXTRC"
-VERSION = 2
+VERSION = 3
 NO = 0xFFFFFFFF
 # Version 1 traces record neither the chunk size nor the policy: these are
 # the values the store used then.
@@ -33,6 +33,7 @@ class Prepare:
     ids: object   # [n, top_k] int32
     hits: object  # [n, top_k] bool
     pred: dict = field(default_factory=dict)  # lead -> [n, k] ids
+    ranked: object = None  # near misses whose ages restarted (version 3)
 
 
 @dataclass
@@ -57,6 +58,7 @@ class Snapshot:
     policy: dict = field(default_factory=dict)  # POLICY_FIELDS; empty for version 1
     piece_bytes: list = field(default_factory=list)  # [layer][piece]
     clock: list = field(default_factory=list)        # per layer token clock
+    used_at: object = None  # [n_layer, n_expert] layer clock at the last use (version 3)
 
 
 class _Reader:
@@ -85,7 +87,7 @@ def records(path):
     if r.data[:len(MAGIC)] == MAGIC:
         r.pos = len(MAGIC)
         (version,) = r.take("I")
-        if version != VERSION:
+        if version not in (2, VERSION):
             raise SystemExit(f"{path}: trace version {version}, this reader knows {VERSION}")
     yield ("H", version)
     used = None
@@ -121,7 +123,7 @@ def records(path):
                 s["expert_bytes"].append(b)
             (n_slots,) = r.take("I")
             s["slots"] = r.raw(n_slots * 12)
-            s["entries"] = r.raw(s["n_layer"] * s["n_expert"] * 16)
+            s["entries"] = r.raw(s["n_layer"] * s["n_expert"] * (24 if version >= 3 else 16))
             used = s["used"]
             yield ("S", s)
         elif tag == b"P":
@@ -131,6 +133,9 @@ def records(path):
                          r.take("QQQIIQQQ")))
             p["ids"] = r.raw(p["n"] * used * 4)
             p["hits"] = r.raw(p["n"] * used)
+            if version >= 3:
+                (count,) = r.take("I")
+                p["ranked"] = r.raw(count * 4)
             yield ("P", p)
         elif tag == b"Q":
             q = dict(zip(("layer", "lead", "n", "k"), r.take("IIII")))
@@ -156,20 +161,23 @@ def read_trace(path):
             s = body
             n_layer, n_expert = s["n_layer"], s["n_expert"]
             flat = np.frombuffer(s["slots"], "<u4").reshape(-1, 3)
-            entries = np.frombuffer(s["entries"], np.dtype([("s", "<f8"), ("l", "<u8")]))
+            fields = [("s", "<f8"), ("l", "<u8")] + ([("u", "<u8")] if s["version"] >= 3 else [])
+            entries = np.frombuffer(s["entries"], np.dtype(fields))
             snapshot = Snapshot(
                 n_layer, n_expert, s["used"], s["tick"], s["cache_limit"], s["cache_bytes"], s["available"],
                 s["class_bytes"], s["layer_class"], s["expert_bytes"], [tuple(map(int, row)) for row in flat],
                 entries["s"].reshape(n_layer, n_expert).copy(),
                 entries["l"].reshape(n_layer, n_expert).astype(np.int64),
                 s["version"], s["n_pieces"], s["read_margin"], s["chunk_bytes"], s["policy"],
-                s["piece_bytes"], s["clock"])
+                s["piece_bytes"], s["clock"],
+                entries["u"].reshape(n_layer, n_expert).astype(np.int64) if s["version"] >= 3 else None)
         elif kind == "P":
             n, used = body["n"], snapshot.used
             ids = np.frombuffer(body["ids"], "<i4").reshape(n, used)
             hits = np.frombuffer(body["hits"], "u1").reshape(n, used).astype(bool)
             prepares.append(Prepare(body["t_start"], body["t_routes"], body["t_end"], body["layer"], n,
-                                    body["read_wait"], body["demand"], body["adopted"], ids, hits))
+                                    body["read_wait"], body["demand"], body["adopted"], ids, hits,
+                                    ranked=np.frombuffer(body["ranked"], "<i4") if "ranked" in body else None))
         elif kind == "Q":
             ids = np.frombuffer(body["ids"], "<i4").reshape(body["n"], body["k"])
             # Predictions are written right after their target layer's prepare.
