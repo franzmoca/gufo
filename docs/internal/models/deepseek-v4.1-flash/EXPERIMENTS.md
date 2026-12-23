@@ -73,7 +73,6 @@ Replies are identical throughout.
 | --- | --- | --- |
 | Store | The expert cache, reads and prefetch moved into Gufo as its experimental expert store; the extension keeps the DeepSeek layout and policy | E124-E130 |
 | Eviction | Use counts decaying over 2,048 tokens, victim by age / 2^class | E105 |
-| Class cap | DeepSeek caps the eviction class at 3 (Gufo's default 7), so a once-popular expert outlives a recent one by at most 8 times its age | Streamed 1214, DSpark, greedy, 12 prompts of 256 tokens, two runs each in mirrored order, identical replies. `UD-Q4_K_XL` (38% of the expert bytes cached): 11.17-11.24 → 11.56-11.85 tok/s, 334 → 315 MiB read per token, short prompts' prefill 4.18 → 4.49 s. `UD-IQ2_XXS` 45 GiB (31%): 20.18-20.22 → 20.63-20.73 tok/s, prefill 1.75 → 1.82 s; default cache (70%) 32.56-32.81 → 32.43-32.46 |
 | Stages | 64-row demand stage, 96-row prefetch stage in alternating halves | E104, E119, E130 |
 | Prefetch | Next-layer prediction for prompt batches (decode and verification predicted after a read stall until it was removed, see Decode prefetch) | E31, E68 |
 | Split launches | Resident experts' gate+up and down during the read stall, bit-identical | E135 |
@@ -274,6 +273,19 @@ Exact options not taken:
 
 ## Rejected
 
+- Capping the eviction class below 7 (December 23, 2026). In replays of
+  recorded expert traces, caps of 4 and 5 cut `UD-Q4_K_XL` chat read stall
+  by 2.4-4.5% and left a four-task coding-agent session within 0.2%; a cap
+  of 3 cost that session 2.1% and a cap of 2 cost it 4.6%. Live on streamed
+  1214, DSpark, greedy, main/5/4/4/5/main on fresh servers, 12 chat prompts
+  of 256 tokens and the agent session's recorded requests replayed with
+  identical token counts, tok/s for main → cap 5 / cap 4:
+  `UD-Q4_K_XL` (38% of the expert bytes cached) chat 11.12 → 11.21 / 11.57,
+  agent 14.28 → 14.32 / 13.90; `UD-IQ2_XXS` at 80 GiB (55%) chat
+  28.78 → 28.77 / 29.05, agent 37.00 → 37.17 / 37.23; default cache (70%)
+  chat 32.32 → 32.42 / 32.42, agent 41.77 → 41.76 / 41.86. Evicting the
+  expert used farthest ahead halves decode reads in the same traces, so the
+  remaining room is in knowing the next experts, not in ranking past use.
 - Decode attempts, all bit-identical but not faster on `UD-Q2_K_XL`: the
   single-token router loading all 20 row chunks before its FMAs (26.1 →
   29.3 us); the fused HC expand, collapse and norm over 8 workgroups with a
