@@ -12,11 +12,15 @@ expert counts as a demand miss.
   store_replay.py TRACE --validate          # recorded policy against the recorded hits
   store_replay.py TRACE max_class=7 max_class=4 max_class=3
   store_replay.py TRACE 'coverage=0.5:3:7'  # max_class 3 below half the expert bytes, else 7
+  store_replay.py TRACE '' evict=belady evict=belady-bypass  # the offline optimum as a bound
 
 A rule is a comma-separated list of Policy overrides (use_half_life,
 use_cap, max_class, clock_rows, recent_rows, narrow_rows, demand_stage_rows)
 or coverage=SHARE:BELOW:ABOVE, which picks max_class from the share of the
-expert bytes the cache holds at each snapshot. The first rule is the base the
+expert bytes the cache holds at each snapshot. evict=belady evicts the
+expert whose next use is farthest (Belady's offline optimum, with the store's
+admission); evict=belady-bypass also leaves a miss uncached when it is used
+again later than that victim. The first rule is the base the
 others are compared with; without rules, the trace's own policy.
 """
 import argparse
@@ -97,9 +101,30 @@ def protect_of(uses, max_class):
     return out
 
 
+def next_uses(events, n_layer, n_expert):
+    """Per prepare index, the experts it routes; and the occurrence lists of
+    each (layer, expert) over prepare indices, for Belady's rule."""
+    occ = {}
+    i = 0
+    for kind, body in events:
+        if kind != "P":
+            continue
+        for e in np.unique(body.ids[body.ids >= 0]):
+            occ.setdefault((body.layer, int(e)), []).append(i)
+        i += 1
+    return {k: np.array(v, np.int64) for k, v in occ.items()}
+
+
 class Store:
-    def __init__(self, snap: Snap, policy: dict, coverage_rule=None):
+    def __init__(self, snap: Snap, policy: dict, coverage_rule=None, occ=None):
         self.p = dict(policy)
+        self.evict = self.p.pop("evict", "store")
+        self.occ = occ
+        self.index = -1
+        self.nxt = np.full((snap.n_layer, snap.n_expert), 1 << 40, np.int64)
+        if occ is not None:
+            for (l, e), v in occ.items():
+                self.nxt[l, e] = v[0]
         self.coverage_rule = coverage_rule
         self.L, self.E, self.top_k = snap.n_layer, snap.n_expert, snap.top_k
         self.class_bytes = list(snap.class_bytes)
@@ -236,11 +261,26 @@ class Store:
         order = np.lexsort((np.arange(len(cand)), score))[:VICTIMS]
         v["entries"] = [(int(cand[i]), int(sl[i]), int(se[i]), int(self.last[sl[i], se[i]])) for i in order]
 
-    def take_spare_or_evict(self, layer, hits):
+    def take_spare_or_evict(self, layer, hits, incoming=None):
         own = self.layer_class[layer]
         for c in range(own, len(self.spare)):
             if self.spare[c]:
                 return self.spare[c].pop()
+        if self.evict != "store":
+            live = (self.s_layer >= 0) & (self.s_class >= own)
+            live &= ~((self.s_layer == layer) & hits[np.maximum(self.s_expert, 0)])
+            idx = np.nonzero(live)[0]
+            if not len(idx):
+                return None
+            far = self.nxt[self.s_layer[idx], self.s_expert[idx]]
+            j = int(np.argmax(far))
+            if (self.evict == "belady-bypass" and incoming is not None
+                    and self.nxt[layer, incoming] > far[j]):
+                return None
+            slot = int(idx[j])
+            self.slot_of[self.s_layer[slot], self.s_expert[slot]] = -1
+            self.s_layer[slot] = self.s_expert[slot] = -1
+            return slot
         rebuilt = filtered = False
         while True:
             v = self.victims[own]
@@ -267,7 +307,7 @@ class Store:
                 continue
             return None
 
-    def acquire(self, layer, allow_evict, hits):
+    def acquire(self, layer, allow_evict, hits, incoming=None):
         own = self.layer_class[layer]
         if not self.free[own] and self.grow_failure[own] != self.tick and not self.grow(own):
             self.grow_failure[own] = self.tick
@@ -276,7 +316,7 @@ class Store:
                 return self.free[c].pop()
         if not allow_evict:
             return None
-        return self.take_spare_or_evict(layer, hits)
+        return self.take_spare_or_evict(layer, hits, incoming)
 
     def place(self, slot, layer, expert):
         self.s_layer[slot], self.s_expert[slot] = layer, expert
@@ -287,6 +327,12 @@ class Store:
         """Returns the per-route hit mask before admission and the missed experts."""
         layer, n, ids = p.layer, p.n, p.ids
         P = self.p
+        self.index += 1
+        if self.occ is not None:
+            for e in np.unique(ids[ids >= 0]):
+                v = self.occ[(layer, int(e))]
+                j = np.searchsorted(v, self.index, side="right")
+                self.nxt[layer, int(e)] = v[j] if j < len(v) else 1 << 40
         for slot in self.borrowed:
             self.spare[self.s_class[slot]].append(slot)
         self.borrowed = []
@@ -329,7 +375,7 @@ class Store:
         placed = np.zeros(self.E, bool)
 
         def take(e, evict):
-            slot = self.acquire(layer, evict, hits)
+            slot = self.acquire(layer, evict, hits, e)
             if slot is None:
                 return False
             self.place(slot, layer, e)
@@ -362,7 +408,7 @@ class Store:
             e = int(e)
             if placed[e]:
                 continue
-            slot = self.acquire(layer, bool(admit[e]), hits)
+            slot = self.acquire(layer, bool(admit[e]), hits, e)
             if slot is not None:
                 self.place(slot, layer, e)
         self.clock[layer] += min(n, P["clock_rows"])
@@ -373,7 +419,11 @@ def parse_rule(text, base):
     policy, coverage = dict(base), None
     for part in filter(None, text.split(",")):
         key, value = part.split("=", 1)
-        if key == "coverage":
+        if key == "evict":
+            if value not in ("store", "belady", "belady-bypass"):
+                raise SystemExit(f"evict={value}: store, belady or belady-bypass")
+            policy["evict"] = value
+        elif key == "coverage":
             share, below, above = (float(x) for x in value.split(":"))
             coverage = (share, below, above)
         elif key not in policy:
@@ -385,7 +435,8 @@ def parse_rule(text, base):
 
 def run(events, policy, coverage, read_cost, validate=False):
     first = events[0][1]
-    store = Store(first, policy, coverage)
+    occ = next_uses(events, first.n_layer, first.n_expert) if policy.get("evict", "store") != "store" else None
+    store = Store(first, policy, coverage, occ)
     a, b = read_cost
     out = dict(agree_d=0, routes_d=0, agree_p=0, routes_p=0, hit_d=0, miss_d_bytes=0, miss_p_bytes=0,
                stall_d=0.0, stall_p=0.0, tokens_d=0, shares=[])
