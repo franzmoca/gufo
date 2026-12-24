@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "src/platform/os/mapped_file.hpp"
+#include "src/runtime/cache/expert_cache.hpp"
 
 namespace gufo::expert_stream {
 
@@ -156,7 +157,7 @@ struct Overlap {
   const void* const* table = nullptr;  // [pieces] device tables
 };
 
-class Store {
+class Store final : public cache::ExpertCache {
 public:
   struct Impl;
 
@@ -164,7 +165,7 @@ public:
    * stream cannot be created. */
   static std::unique_ptr<Store> Create(const Layout& layout,
                                        const Policy& policy);
-  ~Store();
+  ~Store() override;
   Store(const Store&) = delete;
   Store& operator=(const Store&) = delete;
 
@@ -188,7 +189,7 @@ public:
    * do (see TextRunnerExpertCacheClaim). A nonzero cache_limit_bytes still
    * bounds the cache. False when the stage, the shrink or the reads
    * failed. */
-  bool Fit(uint64_t grant_bytes);
+  bool Fit(uint64_t grant_bytes) override;
 
   /* Gives memory back to the host after Fit: frees whole chunks, newest
    * first, until at least `bytes` went or the cache is empty, and holds the
@@ -198,25 +199,27 @@ public:
    * be lent. Waits for queued predictions and drops any background
    * prefetch; call it only while no Prepare runs (serving does when idle).
    * Returns the bytes freed; the cache is held even when that is 0. */
-  uint64_t Release(uint64_t bytes);
+  uint64_t Release(uint64_t bytes) override;
   /* Lets the cache grow back to its grant after Release; it regrows as
    * misses need it, while more than FloorBytes stay available. Returns the
    * bytes the limit rose by: 0 when Release held nothing back. */
-  uint64_t Restore();
+  uint64_t Restore() override;
   /* Bytes Release freed since Fit or the last Restore. */
-  uint64_t ReleasedBytes() const;
+  uint64_t ReleasedBytes() const override;
+  /* Bytes of experts the cache holds (Stats::cache_bytes). */
+  uint64_t CacheBytes() const override;
   /* Free memory below which the cache stops growing
    * (Policy::live_floor_bytes). */
-  uint64_t FloorBytes() const;
+  uint64_t FloorBytes() const override;
   /* Whether the cache lives in device memory the host does not share: an
    * integrated GPU's dedicated memory where it exceeds the host's available
    * memory (Windows with a BIOS carve-out). Host memory pressure then does
    * not concern it. */
-  bool InDeviceMemory() const;
+  bool InDeviceMemory() const override;
   /* Memory the cache may grow into now, as a grant counts it: the free
    * dedicated memory when InDeviceMemory, else the host memory available
    * (gufo::ext::HostAvailableBytes). */
-  uint64_t AvailableBytes() const;
+  uint64_t AvailableBytes() const override;
   /* Device memory Fit still allocates beside the cache: the prefetch stage,
    * 0 once it exists. */
   uint64_t PendingStageBytes() const;
