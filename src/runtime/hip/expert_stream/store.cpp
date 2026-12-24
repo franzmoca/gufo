@@ -37,6 +37,7 @@
 #include "src/runtime/hip/admission_query.hpp"
 #include "src/runtime/hip/expert_stream/file_reads.hpp"
 #include "src/runtime/hip/expert_stream/read_pool.hpp"
+#include "src/runtime/hip/expert_stream/stripe_file.hpp"
 #include "src/runtime/hip/managed_alloc.hpp"
 #include "src/runtime/hip/remap_barrier_device.hpp"
 #include "src/runtime/logging/logging.hpp"
@@ -279,16 +280,6 @@ struct Source {
   platform::PlatformFile direct = platform::kInvalidFile;
   uint64_t offset = 0;
   uint64_t bytes = 0;  // one expert
-};
-
-/* An expert projection's tail in the optional MODEL.gguf.expert-tails file
- * (Store::AttachTails): bytes from `cut` to the end of each
- * expert's projection, at first + expert * stride. */
-struct TailSource {
-  uint64_t start = 0;   // byte offset in the projection where this slice starts
-  uint64_t end = 0;     // byte offset in the projection where this slice ends
-  uint64_t first = 0;   // first record's slice offset in the packed file
-  uint64_t stride = 0;  // bytes between consecutive records in the packed file
 };
 
 /* A packed stripe file (GUFOETL1 v1/v2) holding a contiguous byte slice of
@@ -1336,36 +1327,13 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
   return std::unique_ptr<Store>(new Store(std::move(owner)));
 }
 
-namespace {
-
-/* Tails file header (little endian); the deepseek41 extension's
- * tools/ds41/pack_expert_tails.py writes it. */
-constexpr char kTailMagic[8] = {'G', 'U', 'F', 'O', 'E', 'T', 'L', '1'};
-constexpr uint32_t kTailVersion = 1;
-constexpr uint32_t kTailVersionV2 = 2;
-constexpr uint32_t kTailFlagIsHead = 1;
-constexpr uint32_t kTailFlagHasSlotMap = 2;
-constexpr size_t kTailHeader = 8192;
-constexpr size_t kTailHeaderV2 = 40960;
-
-template<typename T>
-T read_le(const uint8_t* p) {
-  T v;
-  std::memcpy(&v, p, sizeof(T));
-  return v;
-}
-
-}  // namespace
-
-enum class AttachMode { kTail, kHead, kStripe };
-
-bool attach_packed(Store::Impl* store, const char* path, AttachMode mode) {
+bool attach_packed(Store::Impl* store, const char* path, PackedKind mode) {
   if (!path)
     return false;
   const char* tag = store->policy.log_tag.c_str();
-  const char* kind = mode == AttachMode::kHead
+  const char* kind = mode == PackedKind::kHead
                          ? "heads"
-                         : (mode == AttachMode::kTail ? "tails" : "stripe");
+                         : (mode == PackedKind::kTail ? "tails" : "stripe");
   const uint32_t n_layer = store->n_layer;
   const uint32_t n_pieces = store->n_pieces;
   const uint32_t n_expert = store->n_expert;
@@ -1381,132 +1349,25 @@ bool attach_packed(Store::Impl* store, const char* path, AttachMode mode) {
   const platform::PlatformFile fd = platform::OpenReadFile(path, &error);
   if (!platform::FileValid(fd))
     return fail(error.c_str());
-  std::vector<uint8_t> header(kTailHeader);
-  std::vector<std::array<TailSource, kMaxPieces>> slices(n_layer);
-  std::vector<uint16_t> slot_of;
-  bool ok = read_all(fd, header.data(), header.size(), 0);
-  const uint8_t* h = header.data();
-  const uint32_t version = ok ? read_le<uint32_t>(h + 8) : 0;
-  if (!ok || std::memcmp(h, kTailMagic, sizeof(kTailMagic)) != 0 ||
-      (version != kTailVersion && version != kTailVersionV2) ||
-      (version == kTailVersion && mode == AttachMode::kHead) ||
-      read_le<uint32_t>(h + 12) != n_layer ||
-      read_le<uint32_t>(h + 16) != n_expert) {
-    platform::CloseFile(fd);
-    return fail("not a packed expert file for this model layout");
-  }
-  uint32_t start_ppm = 0, end_ppm = 0, flags = 0, n_files = 0;
-  size_t pos = 0;
-  if (version == kTailVersion) {
-    start_ppm = read_le<uint32_t>(h + 20);
-    end_ppm = 1000000;
-    n_files = read_le<uint32_t>(h + 24);
-    pos = 28;
-  } else {
-    start_ppm = read_le<uint32_t>(h + 20);
-    end_ppm = read_le<uint32_t>(h + 24);
-    flags = read_le<uint32_t>(h + 28);
-    n_files = read_le<uint32_t>(h + 32);
-    pos = 36;
-    if (mode == AttachMode::kHead && !(flags & kTailFlagIsHead)) {
-      platform::CloseFile(fd);
-      return fail("file is a tails file, not heads");
-    }
-    if (mode == AttachMode::kTail && (flags & kTailFlagIsHead)) {
-      platform::CloseFile(fd);
-      return fail("file is a heads file, not tails");
-    }
-  }
-  std::vector<uint64_t> file_size(n_files);
-  for (uint32_t i = 0; i < n_files && pos + 8 <= kTailHeader; ++i, pos += 8)
-    file_size[i] = read_le<uint64_t>(h + pos);
-  for (uint32_t l = 0; l < n_layer && ok; ++l)
-    for (uint32_t p = 0; p < n_pieces && ok; ++p) {
-      const size_t entry_bytes = version == kTailVersion ? 36 : 44;
-      if (pos + entry_bytes > kTailHeader) {
-        ok = false;
-        break;
-      }
-      uint64_t bytes = 0, start = 0, end = 0, padded = 0, base = 0;
-      uint32_t file = 0;
-      if (version == kTailVersion) {
-        bytes = read_le<uint64_t>(h + pos);
-        start = read_le<uint64_t>(h + pos + 8);
-        end = bytes;
-        padded = read_le<uint64_t>(h + pos + 16);
-        base = read_le<uint64_t>(h + pos + 24);
-        file = read_le<uint32_t>(h + pos + 32);
-      } else {
-        bytes = read_le<uint64_t>(h + pos);
-        start = read_le<uint64_t>(h + pos + 8);
-        end = read_le<uint64_t>(h + pos + 16);
-        padded = read_le<uint64_t>(h + pos + 24);
-        base = read_le<uint64_t>(h + pos + 32);
-        file = read_le<uint32_t>(h + pos + 40);
-      }
-      pos += entry_bytes;
-      const Source& src = store->source[l][p];
-      const std::optional<uint64_t> size = platform::FileSizeBytes(src.file);
-      ok = bytes == src.bytes && base == src.offset && start < end &&
-           end <= bytes && padded >= end - start && file < n_files && size &&
-           *size == file_size[file];
-      if (mode == AttachMode::kHead)
-        ok = ok && start == 0 && end < bytes;
-      else if (mode == AttachMode::kTail)
-        ok = ok && start > 0 && end == bytes;
-      slices[l][p].start = start;
-      slices[l][p].end = end;
-      slices[l][p].stride = padded;
-    }
-  for (uint32_t l = 0; l < n_layer && ok; ++l, pos += 16) {
-    if (pos + 16 > kTailHeader) {
-      ok = false;
-      break;
-    }
-    const uint64_t first = read_le<uint64_t>(h + pos),
-                   record = read_le<uint64_t>(h + pos + 8);
-    uint64_t piece = 0;
+  std::vector<PackedExpect> expect(size_t{n_layer} * n_pieces);
+  for (uint32_t l = 0; l < n_layer; ++l)
     for (uint32_t p = 0; p < n_pieces; ++p) {
-      const uint64_t padded = slices[l][p].stride;
-      slices[l][p].first = first + piece;
-      slices[l][p].stride = record;
-      piece += padded;
+      const Source& src = store->source[l][p];
+      expect[size_t{l} * n_pieces + p] = {src.offset, src.bytes,
+                                          platform::FileSizeBytes(src.file)};
     }
-    ok = piece == record && first % kDirectAlign == 0 &&
-         record % kDirectAlign == 0;
-  }
-  if (ok && version == kTailVersionV2 && (flags & kTailFlagHasSlotMap)) {
-    const size_t map_bytes = static_cast<size_t>(n_layer) * n_expert * 2;
-    if (kTailHeader + map_bytes > kTailHeaderV2) {
-      ok = false;
-    } else {
-      std::vector<uint8_t> raw(map_bytes);
-      ok = read_all(fd, raw.data(), raw.size(), kTailHeader);
-      slot_of.resize(static_cast<size_t>(n_layer) * n_expert);
-      for (uint32_t l = 0; l < n_layer && ok; ++l) {
-        std::vector<uint8_t> seen(n_expert, 0);
-        for (uint32_t e = 0; e < n_expert && ok; ++e) {
-          const uint16_t s =
-              read_le<uint16_t>(raw.data() + (size_t{l} * n_expert + e) * 2);
-          if (s >= n_expert || seen[s]) {
-            ok = false;
-          } else {
-            seen[s] = 1;
-            slot_of[size_t{l} * n_expert + e] = s;
-          }
-        }
-      }
-    }
-  }
-  const uint64_t end = slices[n_layer - 1][0].first +
-                       (uint64_t)n_expert * slices[n_layer - 1][0].stride;
-  const std::optional<uint64_t> fsize = platform::FileSizeBytes(fd);
-  if (ok && (!fsize || *fsize < end))
-    ok = false;
-  if (!ok) {
+  PackedHeader packed;
+  if (const char* why = read_packed_header(fd, mode, n_layer, n_pieces,
+                                           n_expert, expect, packed)) {
     platform::CloseFile(fd);
-    return fail("it does not match this model's expert tensors; rebuild it");
+    return fail(why);
   }
+  auto& slices = packed.slices;
+  auto& slot_of = packed.slot_of;
+  const uint32_t version = packed.version;
+  const uint32_t start_ppm = packed.start_ppm, end_ppm = packed.end_ppm;
+  const uint64_t end = packed.end;
+  bool ok = true;
   std::vector<uint8_t> a, b;
   for (const auto [l, e] : {std::pair<uint32_t, uint32_t>{0, 0},
                             {n_layer / 2, n_expert / 2},
@@ -1561,15 +1422,15 @@ bool attach_packed(Store::Impl* store, const char* path, AttachMode mode) {
 }
 
 bool Store::AttachTails(const char* path) {
-  return attach_packed(impl_.get(), path, AttachMode::kTail);
+  return attach_packed(impl_.get(), path, PackedKind::kTail);
 }
 
 bool Store::AttachHeads(const char* path) {
-  return attach_packed(impl_.get(), path, AttachMode::kHead);
+  return attach_packed(impl_.get(), path, PackedKind::kHead);
 }
 
 bool Store::AttachStripe(const char* path) {
-  return attach_packed(impl_.get(), path, AttachMode::kStripe);
+  return attach_packed(impl_.get(), path, PackedKind::kStripe);
 }
 
 namespace {

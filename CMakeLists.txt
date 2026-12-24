@@ -472,7 +472,8 @@ if (ENGINE_ENABLE_HIP)
   add_library(gufo_expert_stream_hip STATIC
     src/runtime/hip/expert_stream/file_reads.cpp
     src/runtime/hip/expert_stream/store.cpp
-    src/runtime/hip/expert_stream/store_setup.cpp)
+    src/runtime/hip/expert_stream/store_setup.cpp
+    src/runtime/hip/expert_stream/stripe_file.cpp)
   target_compile_definitions(gufo_expert_stream_hip PRIVATE _GNU_SOURCE
     ENGINE_ENABLE_HIP=1)
   target_link_libraries(gufo_expert_stream_hip PUBLIC gufo_hip_host
