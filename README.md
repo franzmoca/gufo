@@ -44,7 +44,18 @@ This fork branch adds **N-drive packed-stripe expert streaming** (up to 8 NVMe/U
 | --- | ---: | ---: | ---: | ---: |
 | 2-drive v1 (`p1`, 990 PRO + KIOXIA) | `12.6 s` | `21.7–22.0 s` (`652 tok/s`) | `2,540 ms` | `17.00 tok/s` |
 | 2-drive v2 + `io_uring` | `8.6 s` | `21.2 s` (`713 tok/s`) | `2,295 ms` | `17.23 tok/s` |
-| **3-drive v2 (`47/39/14`, + USB4 NVMe, direct-to-slot)** | **`6.8–7.3 s`** | **`20.2–21.0 s` (`734–756 tok/s`)** | **`2,031 ms`** | **`18.67–18.70 tok/s`** |
+| 3-drive v2 (`47/39/14`, + USB4 NVMe, direct-to-slot) | `6.8–7.3 s` | `20.2–21.0 s` (`734–756 tok/s`) | `2,031 ms` | `18.67–18.70 tok/s` |
+| **4-drive v2 (`39/31/15/15`, + second USB4 NVMe)** | **`6.1 s`** | not measured | **`1,551 ms`** | **`20.42–20.44 tok/s`** |
+
+The rows come from different builds of this branch. On one build, with two runs per setup and matching replies:
+
+| Setup (same build) | `12×256` short prompts | `12×256` decode | Coding-agent replay decode (14 requests) |
+| --- | ---: | ---: | ---: |
+| 3 drives (`47/39/14`) | `1,831 ms` | `18.76 tok/s` | `23.75 tok/s` |
+| 4 drives (`41/34/12.5/12.5`) | `1,626 ms` | `19.66 tok/s` | `24.92 tok/s` |
+| 4 drives (`39/31/15/15`) | `1,551 ms` | `20.43 tok/s` | `25.75 tok/s` |
+
+The four drives are a Samsung 990 PRO and a KIOXIA (internal), and a Micron 2400 and a Samsung 970 EVO Plus on separate USB4 controllers. In the second table, the 3-drive setup uses the 970 EVO Plus as its third drive; in the first, the Micron. The `41/34/12.5/12.5` split was measured again beside `39/31/15/15`: `19.52` and `25.01 tok/s`.
 
 See [docs/internal/models/deepseek-v4.1-flash/EXPERIMENTS.md](docs/internal/models/deepseek-v4.1-flash/EXPERIMENTS.md) for the full experiment log.
 
